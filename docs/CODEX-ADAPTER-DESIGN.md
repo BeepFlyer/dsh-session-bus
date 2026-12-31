@@ -240,6 +240,15 @@ Codex thread 收到（由适配器把以下文本放进 `--message`，适配器�
 
 **历史记录更正**：之前一次 `codex queue --resume` 命令退出 0，但输出 `could not resume ...` 警告；消息随后出现在用户输入中。按评审意见，这一观察**不足以确认自动唤起成功**——只记为“入队成功、续接未确认”，不得再引用为“实测成功”。
 
+### 9.4 阶段 0 首轮尝试（2027-01-01，未发送测试消息）
+
+- 只读检查：`codex app-server daemon version` → `failed to connect to ...\app-server-control.sock`（daemon 未运行）；本机 0.180.0-alpha.5.1 的 `codex queue --help` 说明 `--resume` 只是“尝试在 local daemon 或 `--remote` server 续接，失败仅 warning，仍退出 0”。
+- 尝试 `codex app-server daemon start`（同一 0.180.0-alpha.5.1）→ 退出 1：
+  `Error: this CLI has no complete local package; install a packaged Codex CLI or use the standalone installer`
+- `codex doctor`：version `0.180.0-alpha.5.1`，install method `other`，`package root —`，`managed by npm/bun/pnpm: no`（说明当前哈希目录的二进制是 standalone 形式，缺完整 local package）。
+- 默认 PATH 旁 `codex.exe` 为 0.130.0-alpha.5，其 `app-server` 没有 `daemon` 子命令，不能拿它的 daemon 代替。
+- **未发送任何 queue 消息**；阶段 0 仍未完成。下一步需要 RS/Codex 确认：安装 packaged Codex CLI（或 standalone installer 提供的完整包）后重试 daemon，或给出可用的 `--remote` app-server endpoint（及认证 env）。在续接路径验证前不启动 1B 适配器实现。
+
 ## 10. 实施拆分与工作量（1B 最小版）
 
 **实施顺序（按评审调整）**：阶段 0 续接实验通过后才启动 1B 实现。若实验仍失败，先交付“注册 + 可观测入队”能力，把自动唤起标为未支持。
