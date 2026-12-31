@@ -4,6 +4,7 @@
 > 基线：`dsh-session-bus` v0.3.1（commit `e405116`，含 0+1A）
 > RS 已定：**每个 Codex thread 一个 peer**；**支持外部注册**；Codex 应能方便地注册自己的某个会话。
 > 评审处理：补充 `deliveryUnknown`、明确 `ref` 不是幂等键；**阶段 0 的最小续接实验通过前，自动唤起一律标为未确认/未支持，不启动 1B 适配器实现。**
+> **2027-01-01 RS 补充：如果 Codex 没在运行，不需要唤起会话。** 因此 daemon/`--remote` 续接不再是 1B 的前置条件；1B 只做“Codex 正在运行时把消息投进去”。阶段 0 改为验证“运行中的 Codex 能否被 `codex queue` 消费并产生新 turn”，**不使用 `--resume`**。
 
 ## 1. 目标与非目标
 
@@ -11,7 +12,7 @@
 
 - Codex 可以用现有 scoped 凭证**注册自己的一个 thread** 为一个总线 peer；重复注册幂等。
 - DSH 会话用现有的 `bus_peers` / `bus_deliver` 就能看到、找到并给 Codex peer 发消息；模型只需要认识统一的 peer 语义，不需要知道 transport。
-- DSH → Codex（**以阶段 0 实验通过为前提**）：桥把标准信封投进指定 Codex thread（`codex queue --thread <uuid> --message <信封> --resume`），让原 thread 续跑。
+- DSH → Codex（仅当 Codex 正在运行）：桥把标准信封投进指定 Codex thread（`codex queue --thread <uuid> --message <信封>`，**不带 `--resume`**）；Codex 未运行时返回 `codex-not-running`，不排队、不调用 CLI、不尝试唤起。
 - Codex → DSH：沿用 1A 的 `/api/session-bus/external/send`；新增可选 `threadId`，使消息来源是具体的 `codex:<thread-uuid>`，而不是旧的共用 `codex`。
 - 给出 Codex 可读的协议格式与使用文档（如何注册、发、收、解析、回复）。
 
@@ -19,7 +20,7 @@
 
 - 完整 external-peer 邮箱：ack/lease/长轮询/外部收件箱、持久 outbox、`已领取/已处理` 状态（老方案第 2 期）。
 - Codex 的 `steer` / `abort`；Codex 新开 thread 或自动发现所有 thread。
-- 自动启动 Codex daemon / 假设存在桌面注入 API；只使用已验证的 `codex queue` 路径。
+- 自动启动 Codex daemon / `--remote` 续接 / 唤醒未运行的 Codex / 假设存在桌面注入 API。
 - 跨 Codex thread 的全局回执；Codex 桌面端没有可用的外部注入接口时不做承诺。
 
 ## 2. 核心抽象
@@ -144,10 +145,11 @@ Codex CLI 二进制路径/版本属于**本机运维配置**，不接受外部�
 
 1. 校验 hop / `allowFrom`（Codex peer 的 allowFrom 默认 `["*"]`，可设白名单）/ 速率限制。**Codex 只有 `queue`**：收到 `steer`/`abort` 明确返回错误（例如 `unsupported-mode`，不静默当 queue，除非工具描述写明并返回 note；建议直接拒绝）。
 2. 取适配器配置，检查 `enabled`、二进制存在、`--version` 匹配 `requiredVersion`（失败：`adapter-unavailable` / `adapter-version-mismatch`，不调用旧二进制）。
-3. 构造统一信封文本（见 §6），用 `execFile(binary, ['queue','--thread',threadId,'--message',message,'--resume'])`，**参数数组、不经 shell、不拼字符串**；`windowsHide:true`、超时、继承必要环境；不要记录 token。
+   - **运行状态门**：先确认 Codex 正在运行（本机可见 Codex 桌面进程：`ChatGPT.exe`（路径含 `OpenAI.Codex`）以及 Codex 的常驻 `codex.exe`；进程名/路径仅作为可替换的检测实现）。**Codex 未运行 → 立即返回 `codex-not-running`，不入队、不调 CLI、不尝试唤起**；如未来 Codex 侧提供更准确的 presence/心跳，可替换这个检测。
+3. 构造统一信封文本（见 §6），用 `execFile(binary, ['queue','--thread',threadId,'--message',message])`，**不带 `--resume`**，参数数组、不经 shell、不拼字符串；`windowsHide:true`、超时、继承必要环境；不要记录 token。
 4. 解析 CLI 输出与状态口径：
-   - 退出 0 且出现 `Queued message <queueId> for thread <uuid>.` → `queued`（已确认入队）：记 `queueId`；`wake` 只在阶段 0 验证通过并有明确续接证据时才能标 `confirmed`，否则一律 `wake:"unconfirmed"`；
-   - 若同时出现 `could not resume thread ... start a local daemon or specify a server with --remote` → 仍记录 `queued:true`，`wake:"unconfirmed"` / `resumeWarning` 原样摘要；**不能写成“已唤醒”**；
+   - 退出 0 且出现 `Queued message <queueId> for thread <uuid>.` → `queued`（已确认入队）：记 `queueId`；不调用 `--resume`，所以不报告“已唤醒”，可带 `wake:"not-attempted"`（运行中的 Codex 是否消费并产生新 turn 由阶段 0 实测/验收确认）；
+   - `--resume` 已从主路径移除；若未来可选配置仍尝试它并出现 `could not resume` 警告，只能记 `wake:"unconfirmed"`，**不能写成“已唤醒”**；
    - **`deliveryUnknown`**：进程已启动但结果不确定时（超时/被杀、CLI 崩溃、输出无法识别、退出非 0 但没有明确“未入队”证据等），必须返回 `status:"deliveryUnknown"`，并在 recent/audit 记为 `deliveryUnknown`；它**既不是成功也不是失败**，**不得自动重试**，也不要直接再发一次；需要人/模型先查 Codex 队列/会话再决定；
    - 只有**明确可判定**的失败才记 `failed`：启动前校验失败（配置关闭、二进制缺失、版本不符、UUID 非法、未注册 thread 等），或 CLI 明确报告未入队；
    - **不在适配器内自动重试**（避免重复投递）；`ref` 只是话题/关联标记，不是幂等键——人工/模型重发也可能产生重复消息，必须在结果和指南里写明。
@@ -223,20 +225,21 @@ Codex thread 收到（由适配器把以下文本放进 `--message`，适配器�
 4. Codex 用 1A `/external/send` 带 `threadId`、同 `ref`、`hop+1` 回复 → 原 DSH 会话收到，source/name 为 `codex:<thread uuid>`；验证无重复、无自动回环。
 5. 注销/禁用该 peer 后 `bus_peers` 不再列；向它投递返回明确错误；原有 DSH↔DSH 行为、设置页、`bus_peers` 正常。
 
-## 9.3 阶段 0：最小续接实验（先于 1B 实现，阻断项）
+## 9.3 阶段 0（按 RS 新口径修订）：运行中 Codex 的 queue 投递实测
 
-在写 1B 适配器之前，只在受控测试 thread 上验证续接路径：
+**不再验证 daemon/`--remote` 续接；不唤醒未运行的 Codex。** 只在 Codex 正在运行时验证普通 `codex queue` 能否被消费：
 
-1. 只读确认当前状态：`codex app-server daemon version` 目前返回无法连接 control socket（daemon 未运行）；`codex queue --help` 说明 `--resume` 是“尝试在 local daemon 或 `--remote` server 续接，失败仅 warning，仍退出 0”。
-2. 让 RS/Codex 确认可用路径并启动 daemon（或指定 `--remote` 地址/认证 env）；实验前确认不影响正在跑的 Codex 桌面 thread。
-3. 只发**一条**测试消息（UUID、文本、时间记录在案），观察：
-   - CLI 输出是否仍出现 `could not resume ...` 警告；
-   - 目标 thread 的 rollout 是否出现**实际新 turn**（`turn_trigger:"queue"`），且时间/文本对得上；
-   - Codex 在该 turn 内按约定经 `/external/send` 回信；
-   - 退出码 0/`Queued message` **单独不算成功**。
+1. 确认 Codex 正在运行（本机有 `ChatGPT.exe`（路径含 `OpenAI.Codex`）/Codex 常驻进程），且目标 thread 在桌面会话列表中可见；记录时间与 UUID。
+2. **只发一条**测试消息：`codex queue --thread <uuid> --message "<标准头 + 正文>"`，**不带 `--resume`**；不重试。
+3. 观察：
+   - CLI 输出是否有 `Queued message <queueId> for thread <uuid>.`；
+   - 目标 thread 的 rollout 是否出现由该 queue 触发的**实际新 turn**（`turn_trigger:"queue"`），且时间/文本对得上；
+   - Codex 是否读到标准头里的 `kind/ref`，并按约定经 `/external/send`（带 `threadId`、同 `ref`、`hop+1`）回信；
+   - 退出码 0 / `Queued message` **单独不算成功**。
 4. 判定：
-   - **PASS**：观察到实际新 turn + 回信 → 启动 1B-1/2/3（按本文其余设计）；
-   - **FAIL**：无法确认新 turn → **暂停 1B 适配器**，先交付“注册 + 可观测入队（`queued`/`deliveryUnknown`）”能力，自动唤起标 `wake:"unconfirmed"`/未支持，不承诺双向自动通信；另择 daemon/--remote 方案。
+   - **PASS**：观察到实际新 turn + 回信 → 启动 1B-1/2/3；
+   - **FAIL**：运行中仍无法确认新 turn → 暂停自动投递承诺，先交付“注册 + 可观测入队（`queued`/`deliveryUnknown`）”能力，标 `wake:"not-attempted"`/未确认，不承诺双向自动通信；
+   - **Codex 未运行**：适配器直接返回 `codex-not-running`，不排队、不调 CLI、不尝试唤醒。
 
 **历史记录更正**：之前一次 `codex queue --resume` 命令退出 0，但输出 `could not resume ...` 警告；消息随后出现在用户输入中。按评审意见，这一观察**不足以确认自动唤起成功**——只记为“入队成功、续接未确认”，不得再引用为“实测成功”。
 
@@ -247,27 +250,28 @@ Codex thread 收到（由适配器把以下文本放进 `--message`，适配器�
   `Error: this CLI has no complete local package; install a packaged Codex CLI or use the standalone installer`
 - `codex doctor`：version `0.180.0-alpha.5.1`，install method `other`，`package root —`，`managed by npm/bun/pnpm: no`（说明当前哈希目录的二进制是 standalone 形式，缺完整 local package）。
 - 默认 PATH 旁 `codex.exe` 为 0.130.0-alpha.5，其 `app-server` 没有 `daemon` 子命令，不能拿它的 daemon 代替。
-- **未发送任何 queue 消息**；阶段 0 仍未完成。下一步需要 RS/Codex 确认：安装 packaged Codex CLI（或 standalone installer 提供的完整包）后重试 daemon，或给出可用的 `--remote` app-server endpoint（及认证 env）。在续接路径验证前不启动 1B 适配器实现。
+- **未发送任何 queue 消息**。该结果只说明 daemon 路径不可用；按 RS 2027-01-01 新口径（Codex 未运行不要求唤起），**daemon 不再是前置条件**。下一步按修订后的 §9.3 验证：Codex 运行中时，不带 `--resume` 的普通 `codex queue` 是否能被消费并产生新 turn。
 
 ## 10. 实施拆分与工作量（1B 最小版）
 
-**实施顺序（按评审调整）**：阶段 0 续接实验通过后才启动 1B 实现。若实验仍失败，先交付“注册 + 可观测入队”能力，把自动唤起标为未支持。
+**实施顺序（按 RS 2027-01-01 口径调整）**：不等待 daemon/`--remote`；阶段 0 只验证“Codex 正在运行时，普通 `codex queue` 是否被消费并产生新 turn”。通过后启动 1B 实现；若失败，先交付“注册 + 可观测入队（`queued`/`deliveryUnknown`）”能力，未运行时不排队。
 
 | 阶段 | 内容 | 估时 |
 |---|---|---:|
-| **0（阻断）** | 最小续接实验：daemon/`--remote` 路径，确认目标 thread 实际新 turn + Codex 回信 | 0.5–1 天（含协调） |
+| **0（前置验证）** | 运行中 Codex 的普通 `codex queue` 投递实测（不带 `--resume`）：确认目标 thread 实际新 turn + Codex 回信 | 0.25–0.5 天 |
 | 1B-1 | peers.json 存储 + 注册/注销 + 可选只读 `/codex/peers` + `/external/send` 的 `threadId`/来源派生 + `hop` 进入头 | 0.5–1 天 |
 | 1B-2 | Codex adapter（binary/version/config、execFile、解析、warning、`deliveryUnknown`、并发锁、错误码）+ `deliverOnce`/`bus_peers`/`bus_recent` 分支 | 1–1.5 天 |
 | 1B-3 | 指南/协议文档、单测、实机验收、版本/README、回滚验证 | 0.5–1 天 |
 
-总计约 **2.5–4 天**（含阶段 0；不含完整 external mailbox）。
+总计约 **2–3.5 天**（含阶段 0；不含完整 external mailbox）。
 
 ## 11. 待确认 / 风险清单
 
 1. **Codex thread UUID 获取**：1B 注册 API 需要 Codex 自己知道当前 thread UUID。**本次可通过桌面会话列表工具识别当前 UUID**，但不能假定所有 Codex 运行环境都能自动取得；需 Codex 侧确认通用方式。
-2. **二进制路径与版本**：已验证的是 `...\bin\61932a3e1699bb65\codex.exe`（0.180.0-alpha.5.1）；默认 `codex.exe` 是 0.130。固定版本适用于当前 alpha 环境；Codex 升级后需重新验收输出格式与续接行为，并由 owner 更新 `requiredVersion`/路径。
+2. **二进制路径与版本**：已验证的是 `...\bin\61932a3e1699bb65\codex.exe`（0.180.0-alpha.5.1）；默认 `codex.exe` 是 0.130。固定版本适用于当前 alpha 环境；Codex 升级后需重新验收 queue 输出格式与消费行为，并由 owner 更新 `requiredVersion`/路径。
 3. **`codex queue --message` 多行/长文本**：1A 的测试只验证了单行；实现前要验证标准头+换行+中文正文经 argv 是否能被 CLI 接受（若不行需改传参方式，不能静默截断）。
-4. **resume warning / 续接未确认**：CLI 退出 0 但 `could not resume` 警告说明 CLI 自身未确认续接；**此前消息出现在用户输入中，不足以认定自动唤起成功**。在阶段 0 实验通过前，自动唤起标为未支持/`wake:"unconfirmed"`；不要自动重试。`deliveryUnknown` 时更不能当失败后重发。
+4. **不再要求 `--resume`/daemon**：只在 Codex 运行中用不带 `--resume` 的 `codex queue`；历史 `could not resume` 警告属于 daemon 路径，已不再是主路径。**此前消息出现在用户输入中，只能确认它到达了会话，不能证明 CLI 独立自动续接。** 阶段 0 需验证运行中 Codex 是否真正消费 queue 并产生新 turn；退出 0/`Queued message` 不是成功证明。`deliveryUnknown` 时不能当失败后重发。
 5. **外部注册安全**：单个共享 send token 让持有者可注册任意合法 UUID 的 `codex:` peer；不授予 admin/DSH 写权限；是否还要为每个 thread 发单独 token，可后置。
 6. **可选读接口**：是否纳入 `/codex/peers`（减少 Codex 读 `agents.json`）；建议纳入。
 7. **回环提示**：`hop` 属于协作约定，不能保证所有模型回复都正确递增；不遵守时仅靠总线限频/maxHop + 人工规则，非强保证；完整 ack/防回路在 2 期。`ref` 也不是幂等键。
+8. **“Codex 正在运行”的判定**：1B 先用本机进程存在做近似检测（`ChatGPT.exe`/Codex 常驻进程）；若进程在但目标 thread 未打开或 queue 不被消费，结果仍只是 `queued`/未确认，不能保证投递成功。若进程不在 → `codex-not-running`，不排队。后续可由 Codex 侧提供更准确的 presence 信号替换。
