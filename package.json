@@ -24,7 +24,8 @@
     "SPEC.md",
     "icon.svg",
     "locale/*.json",
-    "docs/*.png"
+    "docs/*.png",
+    "docs/*.md"
   ],
   "scripts": {
     "build": "node scripts/build-client.mjs",

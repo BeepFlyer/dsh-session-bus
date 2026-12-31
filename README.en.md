@@ -81,6 +81,7 @@ An external program such as Codex can send a queue message to a chosen DSH sessi
 - The sender is derived from the credential as **Codex** (`from: codex`); any `from` in the body is ignored. `kind` is decision/blocker/handoff/notice (default notice); the message uses the normal bus header (`[... | Codex → <name> | external | HH:MM | kind=… | ref=…]`) and renders in the DSH session's source bubble.
 - Queue only, one-way: there is no external inbox/ack yet, so DSH replies do not route back to Codex. Loopback, target `allowFrom`, `maxHop`, rate limits and queue merging still apply. Wrong/missing token → 401; hop exceeded/denied → 409.
 - Because DSH now gates `webServer` routes with auth by default, all session-bus public routes are registered with `auth: 'anonymous'` and do their own loopback + token check. `/api/session-bus/admin` still accepts only the owner token; the browser admin route `/api/session-bus-admin` is unchanged.
+- Full Codex integration guide (credential, session ids, examples, error codes, limits): [docs/CODEX-GUIDE.md](docs/CODEX-GUIDE.md).
 
 ## Limitations
 

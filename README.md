@@ -177,6 +177,8 @@ Invoke-RestMethod -Method Post "$origin/api/session-bus/external/send" -Headers 
 
 > 版本说明：按 0.3.1 起，所有 session-bus public 路由在 DSH `webServer` 注册时显式带 `auth:'anonymous'`，否则新版 DSH 的默认登录态栅栏会在插件校验 token 之前直接返回 401 `unauthorized`。管理路由 `/api/session-bus/admin` 仍只认 owner token；浏览器同源 `/api/session-bus-admin` 不受影响。
 
+给 Codex 的完整接入说明（凭证、当前 sessionId、请求示例、错误码、限制）：[docs/CODEX-GUIDE.md](docs/CODEX-GUIDE.md)。
+
 ## 存储与安全
 
 - 存储：`~/.dsh/session-bus/`（`agents.json`、`waiting.json`、`settings.json`、`deliveries.jsonl`、`state/recent.jsonl`、`origin.txt`）。
