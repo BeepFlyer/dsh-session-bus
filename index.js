@@ -7,6 +7,7 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { createCodexAdapter, isValidUuid } from './codex-adapter.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // 存储目录优先级：BUS_DIR 环境变量 > ~/.dsh/session-bus。不要把个人路径写死进仓库。
@@ -18,15 +19,22 @@ const DELIVERIES_FILE = path.join(BUS_DIR, 'deliveries.jsonl');
 const RECENT_DIR = path.join(BUS_DIR, 'state');
 const RECENT_FILE = path.join(RECENT_DIR, 'recent.jsonl');
 const REGISTRY_FILE = path.join(RECENT_DIR, 'registry.jsonl');
+const PEERS_FILE = path.join(BUS_DIR, 'peers.json');
+const CODEX_CONFIG_FILE = path.join(BUS_DIR, 'codex-adapter.json');
+const CODEX_PEER_PREFIX = 'codex:';
+const MAX_CODEX_PEERS = 64;
 const SETTINGS_FILE = path.join(BUS_DIR, 'settings.json');
 const TOKEN_FILE = path.join(here, 'token.txt');
 const SEND_TOKEN_FILE = path.join(here, 'send-token.txt');
 
 const BASE = '/api/session-bus';
 const EXTERNAL_SEND_PATH = BASE + '/external/send';
+const CODEX_REGISTER_PATH = BASE + '/codex/register';
+const CODEX_UNREGISTER_PATH = BASE + '/codex/unregister';
+const CODEX_PEERS_PATH = BASE + '/codex/peers';
 const EXTERNAL_SENDER_ID = 'codex';
 const EXTERNAL_SENDER_NAME = 'Codex';
-const PUBLIC_PATHS = [BASE + '/signal', BASE + '/deliver', BASE + '/agents', BASE + '/waiting', BASE + '/log', BASE + '/admin', EXTERNAL_SEND_PATH];
+const PUBLIC_PATHS = [BASE + '/signal', BASE + '/deliver', BASE + '/agents', BASE + '/waiting', BASE + '/log', BASE + '/admin', EXTERNAL_SEND_PATH, CODEX_REGISTER_PATH, CODEX_UNREGISTER_PATH, CODEX_PEERS_PATH];
 const ADMIN_PATH = '/api/session-bus-admin';
 const WINDOW_MS = 3000;
 const STALE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -68,6 +76,10 @@ function ensureStore() {
   if (!existsSync(RECENT_FILE)) writeFileSync(RECENT_FILE, '', 'utf8');
   if (!existsSync(AGENTS_FILE)) writeFileSync(AGENTS_FILE, JSON.stringify({ version: 1, agents: [] }, null, 2) + '\n', 'utf8');
   if (!existsSync(REGISTRY_FILE)) writeFileSync(REGISTRY_FILE, '', 'utf8');
+  if (!existsSync(PEERS_FILE)) writeFileSync(PEERS_FILE, JSON.stringify({ version: 1, peers: [] }, null, 2) + '\n', 'utf8');
+  if (!existsSync(CODEX_CONFIG_FILE)) {
+    writeFileSync(CODEX_CONFIG_FILE, JSON.stringify({ enabled: false, binary: '', requiredVersion: '0.180.0-alpha.5.1', timeoutMs: 45000 }, null, 2) + '\n', 'utf8');
+  }
   if (!existsSync(WAITING_FILE)) writeFileSync(WAITING_FILE, JSON.stringify({ version: 1, waiting: [] }, null, 2) + '\n', 'utf8');
   if (!existsSync(DELIVERIES_FILE)) writeFileSync(DELIVERIES_FILE, '', 'utf8');
   if (!existsSync(SETTINGS_FILE)) writeFileSync(SETTINGS_FILE, JSON.stringify({ version: 1, ...DEFAULT_SETTINGS }, null, 2) + '\n', 'utf8');
@@ -120,6 +132,50 @@ function readAgents() {
 
 function writeAgents(agents) {
   writeFileSync(AGENTS_FILE, JSON.stringify({ version: 1, agents }, null, 2) + '\n', 'utf8');
+}
+
+function readPeers() {
+  const value = readJson(PEERS_FILE, { version: 1, peers: [] });
+  return Array.isArray(value.peers) ? value : { version: 1, peers: [] };
+}
+
+function writePeers(peers) {
+  writeFileSync(PEERS_FILE, JSON.stringify({ version: 1, peers }, null, 2) + '\n', 'utf8');
+}
+
+function findCodexPeer(peers, peerId) {
+  return peers.find((peer) => peer && peer.peerId === peerId && peer.adapter === 'codex');
+}
+
+function readCodexAdapterConfig() {
+  const fallback = { enabled: false, binary: '', requiredVersion: '0.180.0-alpha.5.1', timeoutMs: 45000 };
+  const value = readJson(CODEX_CONFIG_FILE, fallback);
+  return {
+    enabled: value.enabled === true,
+    binary: typeof value.binary === 'string' ? value.binary : '',
+    requiredVersion: typeof value.requiredVersion === 'string' ? value.requiredVersion : fallback.requiredVersion,
+    timeoutMs: Number.isFinite(Number(value.timeoutMs)) ? Math.max(1000, Math.min(120000, Math.trunc(Number(value.timeoutMs)))) : fallback.timeoutMs
+  };
+}
+
+function codexPeerId(threadId) {
+  return CODEX_PEER_PREFIX + String(threadId || '').trim().toLowerCase();
+}
+
+function publicCodexPeer(peer) {
+  return {
+    sessionId: peer.peerId,
+    peerId: peer.peerId,
+    name: peer.name,
+    role: peer.role || '',
+    knows: [],
+    adapter: 'codex',
+    enabled: peer.enabled !== false,
+    allowInterrupt: false,
+    allowAbort: false,
+    capabilities: { queue: true, steer: false, abort: false, ack: false },
+    status: 'external'
+  };
 }
 
 function readWaiting() {
@@ -325,6 +381,7 @@ function verifyHmac(req, rawBody, settings, secretOverride) {
 
 export function apply(ctx) {
   ensureStore();
+  const codexAdapter = createCodexAdapter();
 
   const sweepNow = async () => {
     const now = Date.now();
@@ -513,6 +570,127 @@ export function apply(ctx) {
       return agent.inbox.nextTurn.length + agent.inbox.nextStep.length;
     }
 
+    async function deliverToCodexPeer(options, entry, peer, settings) {
+      entry.adapter = 'codex';
+      entry.delivery = null;
+      const requestedMode = options.mode === 'steer' || options.mode === 'abort' ? options.mode : 'queue';
+      if (peer.enabled === false) {
+        entry.reason = 'peer-disabled';
+        entry.delivery = 'failed';
+        appendAudit(entry);
+        return entry;
+      }
+      if (requestedMode !== 'queue') {
+        entry.reason = 'unsupported-mode';
+        entry.delivery = 'failed';
+        appendAudit(entry);
+        return entry;
+      }
+      if (!allows(options.from, peer)) {
+        entry.reason = 'permission-denied';
+        entry.delivery = 'failed';
+        appendAudit(entry);
+        return entry;
+      }
+      try {
+        await reserveSlot(options.sessionId);
+      } catch (error) {
+        entry.reason = (error && error.code) || 'rate-limited';
+        entry.delivery = 'failed';
+        appendAudit(entry);
+        return entry;
+      }
+      const config = readCodexAdapterConfig();
+      if (!config.enabled) {
+        entry.reason = 'codex-adapter-disabled';
+        entry.delivery = 'failed';
+        appendAudit(entry);
+        return entry;
+      }
+      if (config.binary === '') {
+        entry.reason = 'codex-adapter-unavailable';
+        entry.delivery = 'failed';
+        appendAudit(entry);
+        return entry;
+      }
+      try {
+        const running = await codexAdapter.isRunning();
+        if (!running) {
+          entry.reason = 'codex-not-running';
+          entry.delivery = 'failed';
+          appendAudit(entry);
+          return entry;
+        }
+        const version = await codexAdapter.checkVersion(config.binary, config.requiredVersion);
+        if (!version.ok) {
+          entry.reason = version.reason || 'codex-version-mismatch';
+          entry.delivery = 'failed';
+          if (version.detail) entry.note = version.detail;
+          appendAudit(entry);
+          return entry;
+        }
+        const threadId = peer.adapterRef && typeof peer.adapterRef.threadId === 'string' ? peer.adapterRef.threadId : '';
+        const result = await codexAdapter.queue({
+          binary: config.binary,
+          threadId,
+          message: options.text,
+          timeoutMs: config.timeoutMs
+        });
+        entry.mode = 'queue';
+        entry.adapter = 'codex';
+        entry.delivery = result.status;
+        if (result.queueId) entry.queueId = result.queueId;
+        if (result.wake) entry.wake = result.wake;
+        if (result.warning) entry.warning = result.warning;
+        if (result.status === 'queued') {
+          entry.ok = true;
+          entry.accepted = true;
+          entry.flushed = false;
+          entry.agentStatus = 'external';
+          entry.inboxCount = null;
+          if (result.warning) entry.note = 'queued-with-resume-warning';
+        } else if (result.status === 'deliveryUnknown') {
+          entry.ok = false;
+          entry.accepted = false;
+          entry.deliveryUnknown = true;
+          entry.reason = result.reason || 'codex-queue-unknown';
+          if (result.detail) entry.note = result.detail;
+        } else {
+          entry.ok = false;
+          entry.accepted = false;
+          entry.reason = result.reason || 'codex-queue-failed';
+          if (result.detail) entry.note = result.detail;
+        }
+        try {
+          appendRecent({
+            id: 'recent-' + randomUUID(),
+            at: isoNow(new Date()),
+            from: String(options.from || 'owner'),
+            to: options.sessionId,
+            turn: Number.isFinite(Number(options.turn)) ? Number(options.turn) : null,
+            toolCallId: typeof options.toolCallId === 'string' ? options.toolCallId : null,
+            blockId: null,
+            kind: entry.kind,
+            mode: 'queue',
+            ref: typeof options.ref === 'string' ? options.ref : '',
+            summary: String(options.text || '').replace(/\s+/g, ' ').slice(0, 220),
+            text: String(options.text || '').slice(0, 4000),
+            adapter: 'codex',
+            delivery: result.status,
+            queueId: result.queueId || null,
+            wake: result.wake || 'not-attempted'
+          });
+        } catch (_error) {}
+        appendAudit(entry);
+        return entry;
+      } catch (error) {
+        entry.reason = 'codex-adapter-error: ' + String((error && error.message) || error);
+        entry.delivery = 'failed';
+        appendAudit(entry);
+        return entry;
+      }
+    }
+
     async function deliverOnce(options) {
       const settings = readSettings();
       const entry = {
@@ -539,6 +717,10 @@ export function apply(ctx) {
         entry.reason = 'hop-exceeded';
         appendAudit(entry);
         return entry;
+      }
+      const codexPeer = findCodexPeer(readPeers().peers, options.sessionId);
+      if (codexPeer !== undefined) {
+        return await deliverToCodexPeer(options, entry, codexPeer, settings);
       }
       const agents = readAgents().agents;
       const target = findAgent(agents, options.sessionId);
@@ -1043,6 +1225,128 @@ export function apply(ctx) {
       throw Object.assign(new Error('unknown action: ' + String(action)), { code: 'bad-request' });
     }
 
+    const codexRegisterTimes = [];
+    async function codexPeerHandler(req, res, route) {
+      const expected = readSendToken();
+      if (expected === null) {
+        sendJson(res, 500, { ok: false, error: 'send-token-not-configured' });
+        return;
+      }
+      if (String(req.headers['x-bus-send-token'] ?? '') !== expected) {
+        sendJson(res, 401, { ok: false, error: 'bad-send-token' });
+        return;
+      }
+      try {
+        if (route === CODEX_PEERS_PATH) {
+          if (req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+            return;
+          }
+          const agents = adminListAgents().map((agent) => ({
+            peerId: agent.sessionId,
+            sessionId: agent.sessionId,
+            name: agent.name,
+            role: agent.role || '',
+            knows: agent.knows || [],
+            adapter: 'dsh',
+            capabilities: { queue: true, steer: agent.allowInterrupt !== false, abort: agent.allowAbort === true },
+            status: String(liveAgentStatus(agent.sessionId) || 'unknown')
+          }));
+          const peers = readPeers().peers.filter((peer) => peer && peer.adapter === 'codex').map((peer) => {
+            const pub = publicCodexPeer(peer);
+            return { peerId: pub.peerId, sessionId: pub.sessionId, name: pub.name, role: pub.role, knows: pub.knows, adapter: 'codex', capabilities: pub.capabilities, status: pub.status, enabled: pub.enabled };
+          });
+          sendJson(res, 200, { ok: true, peers: agents.concat(peers) });
+          return;
+        }
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+          return;
+        }
+        const rawBody = await readRawBody(req);
+        const settings = readSettings();
+        const hmac = verifyHmac(req, rawBody, settings, expected);
+        if (!hmac.ok) {
+          sendJson(res, 401, { ok: false, error: hmac.reason });
+          return;
+        }
+        const payload = parseJson(rawBody);
+        const threadRaw = typeof (payload && payload.threadId) === 'string' ? payload.threadId.trim() : '';
+        if (!isValidUuid(threadRaw)) {
+          sendJson(res, 400, { ok: false, error: 'invalid-thread-id' });
+          return;
+        }
+        const threadId = threadRaw.toLowerCase();
+        const peerId = codexPeerId(threadId);
+        if (route === CODEX_REGISTER_PATH) {
+          const nowMs = Date.now();
+          while (codexRegisterTimes.length > 0 && nowMs - codexRegisterTimes[0] > 60000) codexRegisterTimes.shift();
+          if (codexRegisterTimes.length >= 30) {
+            sendJson(res, 429, { ok: false, error: 'register-rate-limited' });
+            return;
+          }
+          codexRegisterTimes.push(nowMs);
+          let outcome = 'updated';
+          await withStoreLock(() => {
+            const peers = readPeers().peers;
+            const existing = findCodexPeer(peers, peerId);
+            const name = typeof payload.name === 'string' && payload.name.trim() !== ''
+              ? payload.name.replace(/\s+/g, ' ').trim().slice(0, 80)
+              : existing && existing.name ? existing.name : 'Codex · ' + threadId.slice(0, 8);
+            const role = typeof payload.role === 'string' ? payload.role.trim().slice(0, 300) : existing && existing.role ? existing.role : '';
+            if (existing) {
+              Object.assign(existing, {
+                adapter: 'codex',
+                adapterRef: { threadId },
+                name,
+                role,
+                enabled: existing.enabled !== false,
+                capabilities: { queue: true, steer: false, abort: false, ack: false },
+                updatedAt: isoNow(new Date())
+              });
+              outcome = 'updated';
+            } else {
+              const count = peers.filter((peer) => peer && peer.adapter === 'codex').length;
+              if (count >= MAX_CODEX_PEERS) throw Object.assign(new Error('too many codex peers'), { code: 'peer-limit' });
+              peers.push({
+                peerId,
+                adapter: 'codex',
+                adapterRef: { threadId },
+                name,
+                role,
+                enabled: true,
+                capabilities: { queue: true, steer: false, abort: false, ack: false },
+                createdAt: isoNow(new Date()),
+                updatedAt: isoNow(new Date())
+              });
+              outcome = 'created';
+            }
+            writePeers(peers);
+            try {
+              appendFileSync(REGISTRY_FILE, JSON.stringify({ at: isoNow(new Date()), by: 'codex', target: peerId, outcome, fields: ['name', 'role'], reason: null, force: false }) + '\n', 'utf8');
+            } catch (_error) {}
+          });
+          sendJson(res, 200, { ok: true, outcome, peer: publicCodexPeer(findCodexPeer(readPeers().peers, peerId)) });
+          return;
+        }
+        // unregister
+        let outcome = 'not-found';
+        await withStoreLock(() => {
+          const before = readPeers().peers;
+          const after = before.filter((peer) => peer && peer.peerId !== peerId);
+          if (after.length !== before.length) outcome = 'removed';
+          writePeers(after);
+          try {
+            appendFileSync(REGISTRY_FILE, JSON.stringify({ at: isoNow(new Date()), by: 'codex', target: peerId, outcome, fields: [], reason: null, force: false }) + '\n', 'utf8');
+          } catch (_error) {}
+        });
+        sendJson(res, 200, { ok: true, outcome, peerId });
+      } catch (error) {
+        const status = error && error.code === 'peer-limit' ? 409 : 400;
+        sendJson(res, status, { ok: false, error: String((error && error.message) || error), code: (error && error.code) || null });
+      }
+    }
+
     // Codex 单向发送（scoped send token；不是 owner/admin token）
     async function externalSendHandler(req, res) {
       if (req.method !== 'POST') {
@@ -1088,11 +1392,31 @@ export function apply(ctx) {
         const agents = readAgents().agents;
         const target = findAgent(agents, sessionId);
         const targetName = (target && target.name) || sessionId;
-        const header = '[session-bus | ' + EXTERNAL_SENDER_NAME + ' → ' + targetName + ' | external | ' + localTime(new Date()) + ' | kind=' + kind + (ref === '' ? '' : ' | ref=' + ref) + ']';
+        let fromId = EXTERNAL_SENDER_ID;
+        let fromName = EXTERNAL_SENDER_NAME;
+        if (payload.threadId !== undefined && payload.threadId !== null) {
+          const threadRaw = typeof payload.threadId === 'string' ? payload.threadId.trim() : '';
+          if (!isValidUuid(threadRaw)) {
+            sendJson(res, 400, { ok: false, error: 'invalid-thread-id' });
+            return;
+          }
+          const peer = findCodexPeer(readPeers().peers, codexPeerId(threadRaw));
+          if (!peer) {
+            sendJson(res, 409, { ok: false, error: 'unknown-codex-peer' });
+            return;
+          }
+          if (peer.enabled === false) {
+            sendJson(res, 409, { ok: false, error: 'codex-peer-disabled' });
+            return;
+          }
+          fromId = peer.peerId;
+          fromName = peer.name;
+        }
+        const header = '[session-bus | ' + fromName + ' → ' + targetName + ' | external | ' + localTime(new Date()) + ' | kind=' + kind + (ref === '' ? '' : ' | ref=' + ref) + ' | hop=' + hop + ']';
         const entry = await deliverOnce({
           eventId: 'evt-' + randomUUID(),
           sessionId,
-          from: EXTERNAL_SENDER_ID,
+          from: fromId,
           source: 'external',
           hop,
           mode: 'queue',
@@ -1100,7 +1424,7 @@ export function apply(ctx) {
           ref,
           text: header + '\n' + text
         });
-        sendJson(res, entry.ok ? 200 : 409, { ok: entry.ok, ...entry });
+        sendJson(res, entry.ok ? 200 : 409, { ok: entry.ok, ...entry, fromPeerId: fromId, fromName });
       } catch (error) {
         sendJson(res, 400, { ok: false, error: String((error && error.message) || error), code: (error && error.code) || null });
       }
@@ -1117,6 +1441,10 @@ export function apply(ctx) {
       const route = url.pathname;
       if (route === EXTERNAL_SEND_PATH) {
         await externalSendHandler(req, res);
+        return;
+      }
+      if (route === CODEX_REGISTER_PATH || route === CODEX_UNREGISTER_PATH || route === CODEX_PEERS_PATH) {
+        await codexPeerHandler(req, res, route);
         return;
       }
       const expected = readToken();
@@ -1263,11 +1591,11 @@ export function apply(ctx) {
     const listAgentsTool = {
       name: 'bus_peers',
       description:
-        'Cross-session peers (session-bus). Lists OTHER DSH sessions registered on this machine — sessions run by the same human, not subagents of this session. Each entry reports status (idle|running), pendingWaits (external-event waits registered with bus_wait_for), and pendingMessages (inbox messages not processed yet; 0 when the session has no live agent). memoryPool is the session\'s own memory directory (where its decisions/backlog are recorded) — read it to recover context after compaction instead of asking. Use the counts to choose a delivery mode: status=idle -> queue (steer is meaningless); status=running and pendingMessages=0 -> queue (the session has no backlog, your message is next in line); status=running and pendingMessages>0 -> the session already has queued deliveries, so an important message sent as mode=steer reaches its next step boundary instead of waiting behind them. Use bus_deliver to message them; to wait for an external event use bus_wait_for. (Previously named bus_list_agents; renamed to avoid confusion with list_agents. The old waitingCount field is now pendingWaits, and is not a message count.)',
+        'Cross-session peers (session-bus). Lists OTHER DSH sessions registered on this machine — sessions run by the same human, not subagents of this session. Each entry reports status (idle|running), pendingWaits (external-event waits registered with bus_wait_for), and pendingMessages (inbox messages not processed yet; 0 when the session has no live agent). memoryPool is the session\'s own memory directory (where its decisions/backlog are recorded) — read it to recover context after compaction instead of asking. Use the counts to choose a delivery mode: status=idle -> queue (steer is meaningless); status=running and pendingMessages=0 -> queue (the session has no backlog, your message is next in line); status=running and pendingMessages>0 -> the session already has queued deliveries, so an important message sent as mode=steer reaches its next step boundary instead of waiting behind them. Use bus_deliver to message them; to wait for an external event use bus_wait_for. (Previously named bus_list_agents; renamed to avoid confusion with list_agents. The old waitingCount field is now pendingWaits, and is not a message count.) Entries with adapter:"codex" (sessionId codex:<thread-uuid>) are external Codex thread peers: queue only, capabilities {queue:true,steer:false,abort:false,ack:false}, status "external", pendingMessages null (unknown; not a count).',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       output,
-      execute: async () => ({
-        agents: adminListAgents().map(({ sessionId, name, role, knows, enabled, allowFrom, allowInterrupt, allowAbort, memoryPool, pendingWaits, pendingMessages }) => ({
+      execute: async () => {
+        const dsh = adminListAgents().map(({ sessionId, name, role, knows, enabled, allowFrom, allowInterrupt, allowAbort, memoryPool, pendingWaits, pendingMessages }) => ({
           sessionId,
           name,
           role,
@@ -1280,14 +1608,21 @@ export function apply(ctx) {
           pendingWaits: Number(pendingWaits) || 0,
           pendingMessages: Number(pendingMessages) || 0,
           status: String(liveAgentStatus(sessionId) || 'unknown')
-        }))
-      })
+        }));
+        const codex = readPeers().peers.filter((peer) => peer && peer.adapter === 'codex').map((peer) => Object.assign(publicCodexPeer(peer), {
+          allowFrom: Array.isArray(peer.allowFrom) ? peer.allowFrom : ['*'],
+          memoryPool: '',
+          pendingWaits: 0,
+          pendingMessages: null
+        }));
+        return { agents: dsh.concat(codex) };
+      }
     };
 
     const deliverTool = {
       name: 'bus_deliver',
       description:
-        'Deliver a one-shot message to another registered DSH session (cross-session bus). Target MUST be a sessionId from bus_peers. Choose mode deliberately:\n- queue (default) — waits behind the recipient\'s current turn. Use for orders, status sync, notices, non-urgent follow-ups.\n- steer — inserted at the recipient\'s NEXT STEP boundary; it does not discard completed work, but the recipient sees your new direction earlier. Use when it is heading the wrong way or you have critical information it needs mid-run. Current-step work may be wasted, never lost.\n- abort — hard-stops the recipient\'s active turn (cancel; pending queue is kept). Side effects are NOT rolled back and there is no resume hook; use only when the recipient is stuck (e.g. a tool with no response). Disabled by default; enable per-session in the plugin settings. Requires reason.\nQueue deliveries MERGE: when this sender already has a pending block in the recipient\'s inbox, the new text is appended into that block instead of queueing another message, so the inbox holds at most one block per sender. Within a merged block, entries sharing the same ref are marked [旧] except the latest [最新]; old entries are never deleted. A steer also packs the recipient\'s pending ordinary queue blocks into one emergency message and removes them from the queue (only if it fits the size cap). The return reports agentStatus, inboxCount (messages the recipient still has to process), merged, and packed (number of backlog blocks folded into a steer). kind defaults to notice.\nAsk yourself: if the recipient saw this after finishing, would that clearly waste work? Yes → steer; no → queue.\nIf the bus_* tools are unavailable (plugin not loaded), inspect the profile bundles; do NOT substitute list_agents (it lists only this session\'s own subagents).\nRelated: bus_peers (who exists), bus_wait_for (wait for external events), bus_list_waiting / bus_clear_waiting (manage your own waits).',
+        'Deliver a one-shot message to another registered DSH session (cross-session bus). Target MUST be a sessionId from bus_peers. Choose mode deliberately:\n- queue (default) — waits behind the recipient\'s current turn. Use for orders, status sync, notices, non-urgent follow-ups.\n- steer — inserted at the recipient\'s NEXT STEP boundary; it does not discard completed work, but the recipient sees your new direction earlier. Use when it is heading the wrong way or you have critical information it needs mid-run. Current-step work may be wasted, never lost.\n- abort — hard-stops the recipient\'s active turn (cancel; pending queue is kept). Side effects are NOT rolled back and there is no resume hook; use only when the recipient is stuck (e.g. a tool with no response). Disabled by default; enable per-session in the plugin settings. Requires reason.\nQueue deliveries MERGE: when this sender already has a pending block in the recipient\'s inbox, the new text is appended into that block instead of queueing another message, so the inbox holds at most one block per sender. Within a merged block, entries sharing the same ref are marked [旧] except the latest [最新]; old entries are never deleted. A steer also packs the recipient\'s pending ordinary queue blocks into one emergency message and removes them from the queue (only if it fits the size cap). The return reports agentStatus, inboxCount (messages the recipient still has to process), merged, and packed (number of backlog blocks folded into a steer). kind defaults to notice.\nAsk yourself: if the recipient saw this after finishing, would that clearly waste work? Yes → steer; no → queue.\nIf the bus_* tools are unavailable (plugin not loaded), inspect the profile bundles; do NOT substitute list_agents (it lists only this session\'s own subagents).\nRelated: bus_peers (who exists), bus_wait_for (wait for external events), bus_list_waiting / bus_clear_waiting (manage your own waits). Targets whose sessionId is codex:<thread-uuid> are external Codex thread peers (adapter:"codex" in bus_peers); they support ONLY queue — steer/abort are rejected. Codex deliveries report delivery:"queued" (accepted into Codex queue; wake not attempted) or deliveryUnknown (do NOT retry blindly). There is no processed ack for Codex.',
       parameters: {
         type: 'object',
         properties: {
@@ -1342,10 +1677,18 @@ export function apply(ctx) {
         } catch (_error) {}
         const toolCallId = exec && typeof exec.callId === 'string' ? exec.callId : null;
         const hop = Number.isFinite(Number(args.hop)) ? Number(args.hop) + 1 : 1;
-        let header = '[session-bus | ' + callerName(caller) + ' → ' + callerName(sessionId) + ' | session | ' + localTime(new Date()) + ' | kind=' + kind;
-        if (refArg !== '') header += ' | ref=' + refArg;
-        if (mode === 'steer') header += ' | 紧急';
-        header += ']';
+        const codexTarget = findCodexPeer(readPeers().peers, sessionId);
+        let header;
+        if (codexTarget !== undefined) {
+          header = '[session-bus | ' + callerName(caller) + ' → ' + codexTarget.name + ' | external | ' + localTime(new Date()) + ' | kind=' + kind;
+          if (refArg !== '') header += ' | ref=' + refArg;
+          header += ' | hop=' + hop + ']';
+        } else {
+          header = '[session-bus | ' + callerName(caller) + ' → ' + callerName(sessionId) + ' | session | ' + localTime(new Date()) + ' | kind=' + kind;
+          if (refArg !== '') header += ' | ref=' + refArg;
+          if (mode === 'steer') header += ' | 紧急';
+          header += ']';
+        }
         const entry = await deliverOnce({
           eventId: 'evt-' + randomUUID(),
           sessionId,
@@ -1361,6 +1704,22 @@ export function apply(ctx) {
           toolCallId,
           text: header + '\n' + text
         });
+        if (entry.deliveryUnknown === true) {
+          return {
+            ok: false,
+            status: 'deliveryUnknown',
+            sessionId,
+            hop,
+            mode: entry.mode,
+            kind,
+            ref: refArg,
+            adapter: entry.adapter || null,
+            delivery: entry.delivery || null,
+            reason: entry.reason || 'codex-queue-unknown',
+            note: entry.note,
+            request: entry
+          };
+        }
         if (!entry.ok) throw new Error('bus_deliver failed: ' + String(entry.reason || 'unknown'));
         return {
           ok: true,
@@ -1373,6 +1732,10 @@ export function apply(ctx) {
           inboxCount: entry.inboxCount,
           merged: entry.merged === true,
           packed: entry.packed === 0 ? 0 : entry.packed === undefined ? 0 : entry.packed,
+          adapter: entry.adapter || null,
+          delivery: entry.delivery || null,
+          queueId: entry.queueId || null,
+          wake: entry.wake || null,
           note: entry.note,
           request: entry
         };
@@ -1382,7 +1745,7 @@ export function apply(ctx) {
     const recentTool = {
       name: 'bus_recent',
       description:
-        'Look back at deliveries THIS session sent on the session bus and whether each is still pending in the recipient inbox. Merged deliveries share one blockId; membership is checked by blockId, not by each original message id. Reads only a LIVE agent inbox: a session without a live agent is reported as unknown and is NOT woken (bus_recent never calls resolveAgent). Use it before sending again: if the thing is already pending, do not repeat it.',
+        'Look back at deliveries THIS session sent on the session bus and whether each is still pending in the recipient inbox. Merged deliveries share one blockId; membership is checked by blockId, not by each original message id. Reads only a LIVE agent inbox: a session without a live agent is reported as unknown and is NOT woken (bus_recent never calls resolveAgent). Use it before sending again: if the thing is already pending, do not repeat it. Codex peer deliveries (to codex:<uuid>) are not pending/taken inbox items: they appear in queued / deliveryUnknown / failed with their adapter status; deliveryUnknown means do NOT retry blindly.',
       parameters: {
         type: 'object',
         properties: {
@@ -1411,7 +1774,17 @@ export function apply(ctx) {
         const pending = [];
         const taken = [];
         const unknownByTarget = new Map();
+        const queued = [];
+        const deliveryUnknown = [];
+        const failed = [];
         for (const record of selected) {
+          if (record.adapter === 'codex' || String(record.to || '').indexOf('codex:') === 0) {
+            const item = { at: record.at, to: record.to, kind: record.kind, ref: record.ref || '', summary: record.summary, status: record.delivery || 'unknown', queueId: record.queueId || null, wake: record.wake || null };
+            if (record.delivery === 'queued') queued.push(item);
+            else if (record.delivery === 'deliveryUnknown') deliveryUnknown.push(item);
+            else failed.push(item);
+            continue;
+          }
           let live = liveCache.get(record.to);
           if (live === undefined) {
             try {
@@ -1450,7 +1823,10 @@ export function apply(ctx) {
           limit,
           pending,
           taken,
-          unknown: [...unknownByTarget.values()]
+          unknown: [...unknownByTarget.values()],
+          queued,
+          deliveryUnknown,
+          failed
         };
       }
     };

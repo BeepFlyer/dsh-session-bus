@@ -218,7 +218,10 @@ test('all public routes opt out of DSH web auth while admin fetch stays browser-
     '/api/session-bus/waiting',
     '/api/session-bus/log',
     '/api/session-bus/admin',
-    '/api/session-bus/external/send'
+    '/api/session-bus/external/send',
+    '/api/session-bus/codex/register',
+    '/api/session-bus/codex/unregister',
+    '/api/session-bus/codex/peers'
   ];
   for (const routePath of publicPaths) {
     assert.equal(routes.get(routePath)?.auth, 'anonymous', routePath);
@@ -322,6 +325,152 @@ test('owner public deliver route still works unchanged with the owner token', as
   const message = agents.get('session-owner-target').inbox.nextTurn[0];
   assert.ok(message.content[0].text.startsWith('[session-bus | owner → '));
   assert.equal(message.source.kind, 'webhook');
+});
+
+test('Codex peers register idempotently, list with capabilities, and derive thread-scoped senders', async () => {
+  const threadId = '11111111-2222-3333-4444-555555555555';
+  const peerId = 'codex:' + threadId;
+  const register = await invokePublic('/api/session-bus/codex/register', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ threadId, name: 'Codex · T', role: 'test thread' })
+  });
+  assert.equal(register.status, 200);
+  assert.equal(register.json.outcome, 'created');
+  assert.equal(register.json.peer.peerId, peerId);
+  assert.deepEqual(register.json.peer.capabilities, { queue: true, steer: false, abort: false, ack: false });
+
+  const again = await invokePublic('/api/session-bus/codex/register', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ threadId: threadId.toUpperCase(), name: 'Codex · T2' })
+  });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.outcome, 'updated');
+  assert.equal(again.json.peer.name, 'Codex · T2');
+
+  const badUuid = await invokePublic('/api/session-bus/codex/register', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ threadId: 'not-a-uuid' })
+  });
+  assert.equal(badUuid.status, 400);
+  assert.equal(badUuid.json.error, 'invalid-thread-id');
+
+  const noToken = await invokePublic('/api/session-bus/codex/register', {
+    body: JSON.stringify({ threadId })
+  });
+  assert.equal(noToken.status, 401);
+  const ownerToken = await invokePublic('/api/session-bus/codex/register', {
+    headers: { 'x-bus-send-token': 'test-owner-token' },
+    body: JSON.stringify({ threadId })
+  });
+  assert.equal(ownerToken.status, 401);
+
+  const directory = await invokePublic('/api/session-bus/codex/peers', {
+    method: 'GET',
+    headers: { 'x-bus-send-token': 'test-send-token' }
+  });
+  assert.equal(directory.status, 200);
+  const listed = directory.json.peers.find((peer) => peer.peerId === peerId);
+  assert.equal(listed.adapter, 'codex');
+  assert.equal(listed.capabilities.queue, true);
+  assert.equal(listed.capabilities.steer, false);
+
+  const toolsList = await peers();
+  const codexEntry = toolsList.agents.find((agent) => agent.sessionId === peerId);
+  assert.equal(codexEntry.adapter, 'codex');
+  assert.equal(codexEntry.pendingMessages, null);
+  assert.equal(codexEntry.capabilities.queue, true);
+  assert.equal(codexEntry.capabilities.steer, false);
+
+  agents.set('session-thread-target', fakeAgent('session-thread-target', 'idle'));
+  const sent = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ sessionId: 'session-thread-target', text: 'from thread', kind: 'decision', ref: 'thread-ref', threadId })
+  });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.json.fromPeerId, peerId);
+  assert.equal(sent.json.fromName, 'Codex · T2');
+  const message = agents.get('session-thread-target').inbox.nextTurn[0];
+  assert.equal(message.source.senderSessionId, peerId);
+  assert.ok(message.content[0].text.startsWith('[session-bus | Codex · T2 → session-thread-target | external | '));
+  assert.match(message.content[0].text, /ref=thread-ref \| hop=1\]/);
+
+  const unknownThread = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ sessionId: 'session-thread-target', text: 'x', threadId: '99999999-8888-4777-a666-555555555555' })
+  });
+  assert.equal(unknownThread.status, 409);
+  assert.equal(unknownThread.json.error, 'unknown-codex-peer');
+
+  const codexRecent = await tools.get('bus_recent').execute({ sessionId: peerId }, caller);
+  assert.equal(Array.isArray(codexRecent.queued), true);
+});
+
+test('bus_deliver to a Codex peer is queue-only and reports adapter failures without waking', async () => {
+  const threadId = '22222222-3333-4444-5555-666666666666';
+  const peerId = 'codex:' + threadId;
+  const register = await invokePublic('/api/session-bus/codex/register', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ threadId, name: 'Codex · Q' })
+  });
+  assert.equal(register.status, 200);
+
+  // The temp bus has the auto-created default codex-adapter config (disabled), so delivery must
+  // hit the adapter gate rather than resolveAgent, and fail with a clear reason.
+  await assert.rejects(
+    tools.get('bus_deliver').execute({ sessionId: peerId, text: 'hello codex', kind: 'decision', ref: 'q' }, caller),
+    /codex-adapter-disabled/
+  );
+  await assert.rejects(
+    tools.get('bus_deliver').execute({ sessionId: peerId, text: 'steer?', mode: 'steer' }, caller),
+    /unsupported-mode/
+  );
+
+  const unregister = await invokePublic('/api/session-bus/codex/unregister', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ threadId })
+  });
+  assert.equal(unregister.status, 200);
+  assert.equal(unregister.json.outcome, 'removed');
+  const after = await peers();
+  assert.equal(after.agents.some((agent) => agent.sessionId === peerId), false);
+
+  // Unknown threadId after unregister is rejected instead of silently falling back to the shared codex identity.
+  const afterUnregister = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ sessionId: 'session-thread-target', text: 'x', threadId })
+  });
+  assert.equal(afterUnregister.status, 409);
+  assert.equal(afterUnregister.json.error, 'unknown-codex-peer');
+});
+
+test('bus_recent surfaces Codex adapter statuses separately from DSH inbox states', async () => {
+  const threadId = '33333333-4444-5555-6666-777777777777';
+  const peerId = 'codex:' + threadId;
+  fs.appendFileSync(
+    path.join(busDir, 'state', 'recent.jsonl'),
+    JSON.stringify({
+      id: 'recent-cx-test',
+      at: '2027-01-01T00:00:00+08:00',
+      from: 'session-a',
+      to: peerId,
+      blockId: null,
+      kind: 'decision',
+      mode: 'queue',
+      ref: 'cx',
+      summary: 'codex test',
+      text: 'codex test',
+      adapter: 'codex',
+      delivery: 'queued',
+      queueId: 'q-123',
+      wake: 'not-attempted'
+    }) + '\n',
+    'utf8'
+  );
+  const result = await tools.get('bus_recent').execute({ sessionId: peerId }, caller);
+  assert.equal(result.queued.length, 1);
+  assert.equal(result.queued[0].queueId, 'q-123');
+  assert.equal(result.pending.length, 0);
+  assert.equal(result.taken.length, 0);
 });
 
 test.after(() => {

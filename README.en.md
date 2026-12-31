@@ -72,16 +72,16 @@ The UI strips that line: waking messages render as a left “📡 from session X
 
 Settings → Session bus: registry, memory pool paths, guardrails. Per-session: `allowFrom`, `allowInterrupt`, `allowAbort`, `memoryPool`. Loopback HTTP API needs `x-bus-token` (see README.md for paths). State and token never enter the repository.
 
-### One-way Codex send (scoped send token)
+### Codex peers (0.4.0 · scoped send token, one thread per peer)
 
-An external program such as Codex can send a queue message to a chosen DSH session without holding the owner token.
+Each Codex thread is a peer `codex:<thread-uuid>`. The Codex-scoped `send-token.txt` can send, register/unregister its own `codex:` peers and read the public peer directory — never owner/admin routes. Do not give Codex `token.txt`.
 
-- Credential: `send-token.txt` in the plugin directory (auto-generated on first load, git-ignored; override with `BUS_SEND_TOKEN`). Never give Codex `token.txt` — that one is owner/admin-scoped.
-- Request: `POST /api/session-bus/external/send`, header `x-bus-send-token: <send-token>`, JSON body `{sessionId, text, kind?, ref?, hop?}`.
-- The sender is derived from the credential as **Codex** (`from: codex`); any `from` in the body is ignored. `kind` is decision/blocker/handoff/notice (default notice); the message uses the normal bus header (`[... | Codex → <name> | external | HH:MM | kind=… | ref=…]`) and renders in the DSH session's source bubble.
-- Queue only, one-way: there is no external inbox/ack yet, so DSH replies do not route back to Codex. Loopback, target `allowFrom`, `maxHop`, rate limits and queue merging still apply. Wrong/missing token → 401; hop exceeded/denied → 409.
-- Because DSH now gates `webServer` routes with auth by default, all session-bus public routes are registered with `auth: 'anonymous'` and do their own loopback + token check. `/api/session-bus/admin` still accepts only the owner token; the browser admin route `/api/session-bus-admin` is unchanged.
-- Full Codex integration guide (credential, session ids, examples, error codes, limits): [docs/CODEX-GUIDE.md](docs/CODEX-GUIDE.md).
+- Register: `POST /api/session-bus/codex/register` with `x-bus-send-token` and `{threadId, name?, role?}` (idempotent); unregister with `POST /api/session-bus/codex/unregister {threadId}`; directory via `GET /api/session-bus/codex/peers`.
+- Codex → DSH: `POST /api/session-bus/external/send` with `{sessionId, text, kind?, ref?, hop?, threadId?}`. Passing `threadId` requires prior registration and makes the source/display name thread-specific; no `threadId` keeps the legacy shared `codex` identity. `from` is always derived, never trusted from the body.
+- DSH → Codex: `bus_peers` lists Codex peers (`adapter:"codex"`, `capabilities:{queue:true,steer:false,abort:false,ack:false}`, `pendingMessages:null`). `bus_deliver` to a Codex peer is queue-only: the host calls `codex queue --thread <uuid> --message <header+text>` **without `--resume`**, only while Codex is running; otherwise `codex-not-running` (nothing queued/woken). Results are `delivery:"queued"` (`queueId`, `wake:"not-attempted"`) or `deliveryUnknown` (never auto-retry); there is no processed ack. `bus_recent` reports `queued` / `deliveryUnknown` / `failed` separately.
+- Adapter config (owner): `~/.dsh/session-bus/codex-adapter.json` `{enabled, binary, requiredVersion, timeoutMs}`; default disabled. Current verified CLI is 0.180.0-alpha.5.1; revalidate after Codex upgrades. No daemon or waking a closed Codex.
+- Replies: Codex calls `/external/send` with its registered `threadId`, same `ref`, `hop+1`. `ref` is a topic key, not an idempotency key. Full guide: [docs/CODEX-GUIDE.md](docs/CODEX-GUIDE.md).
+- All public routes (including `/codex/*`) are registered with `auth: 'anonymous'` plus handler-level loopback + scoped token checks; `/api/session-bus/admin` still accepts only the owner token.
 
 ## Limitations
 

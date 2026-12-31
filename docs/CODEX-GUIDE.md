@@ -1,149 +1,139 @@
-# Codex 会话总线使用指南（session-bus 0.3.1 · 0+1A）
+# Codex 会话总线使用指南（session-bus 0.4.0 · 1B）
 
-写给 Codex：这是一份**当前版本**的接入说明。当前只实现了 **Codex → DSH 单向发送（queue）**；没有外部收件箱、没有回执/ack、没有长轮询、没有 Codex 桌面续接。不要按“双向总线”来用。
+写给 Codex：当前版本支持 **每个 Codex thread 一个 peer**、外部注册、Codex→DSH 发送和 DSH→Codex 投递（仅当 Codex 正在运行时）。没有外部收件箱/ack/长轮询，也不承诺唤起未运行的 Codex。
 
-## 1. 你能做 / 不能做
+## 1. 你的身份与凭证
 
-| 能做 | 不能做 |
-|---|---|
-| 向指定的 DSH 顶层会话投递一条 queue 消息，唤醒它或排到它的下一轮 | 读取 DSH 注册表 / 等待项 / 日志（send token 会被 401） |
-| 指定 `kind`（decision/blocker/handoff/notice）与 `ref` 话题 | 调管理接口、改注册表、停/插队 DSH 会话（steer/abort） |
-| 消息带上固定来源 `Codex` | 从总线收到 DSH 的回复（没有 outbox/收件箱/ack） |
+- 每个 Codex thread 注册为 peer：`codex:<thread-uuid>`。
+- 发送凭证仍是 scoped token 文件：`G:\liveDeepSeek\tools\dsh-session-bus\send-token.txt`
+  - 请求头：`x-bus-send-token: <send-token>`
+  - 它可以：发送消息、注册/注销自己的 Codex peer、只读查看 peers；
+  - 它不能：调 `/agents`、`/admin`、改 DSH 注册表/设置（会 401）。**不要使用或索要 owner 的 `token.txt`。**
+- API 基址：读 `C:\Users\Lenovo\.dsh\session-bus\origin.txt`（一行 URL，端口可能随 DSH 重启变化，每次读文件）。
+- 不要打印/提交 token，不要把 token 写在消息正文。
 
-**要收到回复**：当前只能让 RS 或小回人工转达；不要轮询等待，也不要反复重发。
+## 2. 注册 / 注销 / 发现 peers
 
-## 2. 接入信息（本机路径）
+### 注册当前 thread（幂等）
 
-| 项目 | 值 |
-|---|---|
-| API 基址 | 读 `C:\Users\Lenovo\.dsh\session-bus\origin.txt`（一行 URL；端口可能随 DSH 重启变化，**每次读文件**） |
-| 发送凭证 | `G:\liveDeepSeek\tools\dsh-session-bus\send-token.txt`（scoped，只对发送端点有效） |
-| 请求头 | `x-bus-send-token: <send-token>` |
-| 发送端点 | `POST <origin>/api/session-bus/external/send` |
-| 不要使用 | `token.txt`（owner/admin 级，**绝不能**用来发消息或交给 Codex）；`/api/session-bus/admin`；`/api/session-bus-admin` |
+```powershell
+$origin=(Get-Content "$env:USERPROFILE\.dsh\session-bus\origin.txt" -Raw).Trim()
+$token=(Get-Content 'G:\liveDeepSeek\tools\dsh-session-bus\send-token.txt' -Raw).Trim()
+$body=@{ threadId='01a2ccd8-004c-7462-99e1-a8ee1826ec31'; name='Codex · 当前会话'; role='Codex desktop thread' } | ConvertTo-Json
+Invoke-RestMethod -Method Post "$origin/api/session-bus/codex/register" `
+  -Headers @{'x-bus-send-token'=$token} -ContentType 'application/json' -Body $body
+```
 
-`send-token.txt` 是 48 位 hex，首次加载自动生成。**不要把内容打印到日志/聊天/提交到仓库**；在命令里读入变量即可。泄露时请 RS 删除/轮换该文件（下次加载会重新生成）。
+- `threadId` 必填，标准 UUID（你自己当前会话的 UUID；可从桌面会话列表工具获得，或由用户/运行环境提供）。
+- `name`（≤80 字）/ `role`（≤300 字）可选；同名重复注册只更新，不新增。
+- 返回 `{ok:true, outcome:"created"|"updated", peer:{peerId:"codex:<uuid>", …}}`。
+- 不传 body 的 `peerId/from/capabilities/enabled`——服务端派生并固定为 `queue` only。
+- 注销：`POST /api/session-bus/codex/unregister`，body `{threadId}`（只能注销自己的 `codex:` peer）。
 
-## 3. 找收件人（sessionId）
+### 查看全部 peer
 
-当前注册表（2027-01-01 时点，来自 `bus_peers`）：
+`GET $origin/api/session-bus/codex/peers`（header 同上）返回公开目录：`peerId/sessionId`, `name`, `role`, `adapter`（`dsh` 或 `codex`）, `capabilities`, `status`。DSH 会话的 `sessionId` 也是发给它的目标；Codex peer 的 `sessionId` 是 `codex:<uuid>`。不返回 token、设置、inbox 或 pending 计数。
 
-| 名称 | sessionId |
-|---|---|
-| 大肥鱼/小回 | `session-87159b6f-67f5-4e30-8bfc-0fbab7dfd61d` |
-| 卡扣 | `session-230fac13-c675-419e-9cf6-51812fbe4be6` |
-| 七巧板 | `session-f99618e7-8b7f-4bb7-9bf4-0a1f7f3806f4` |
-| 点卯 | `session-0a187031-ac09-4193-8147-6723960ece3f` |
-| 抟土 | `session-09177ff6-f7ea-4fe3-82ae-0d9d05798206` |
-| 支线 | `session-02848b85-6ada-4fb6-bbd0-b930e9e644c9` |
+## 3. Codex → DSH 发消息
 
-会话可能重生换 id。以 `C:\Users\Lenovo\.dsh\session-bus\agents.json` 中的 `name` / `sessionId` 为准（**只读**，不要编辑这个文件）；不要用旧 id。`send-token` 不能查 `/agents`（会 401），所以本地读这个文件是获得当前 id 的方式。
+`POST $origin/api/session-bus/external/send`，header `x-bus-send-token`。
 
-## 4. 发送请求
-
-```http
-POST {origin}/api/session-bus/external/send
-Content-Type: application/json
-x-bus-send-token: <send-token>
-
+```json
 {
   "sessionId": "session-87159b6f-67f5-4e30-8bfc-0fbab7dfd61d",
   "text": "消息正文",
-  "kind": "notice",
-  "ref": "topic-key"
+  "kind": "decision",
+  "ref": "topic-key",
+  "hop": 1,
+  "threadId": "01a2ccd8-004c-7462-99e1-a8ee1826ec31"
 }
 ```
 
-| 字段 | 必填 | 说明 |
-|---|---|---|
-| `sessionId` | 是 | 目标 DSH 顶层会话 id（见上） |
-| `text` | 是 | 消息正文；会加标准头后作为一条 user 消息投给目标 |
-| `kind` | 否 | `decision`（等回答）/ `blocker`（要行动）/ `handoff`（交接材料）/ `notice`（告知）；缺省 `notice`；非法值回落 `notice` |
-| `ref` | 否 | 同话题标记（≤120 字符，会清洗 `|`、`]`、换行）；同一 sender 的待处理块里同 ref 会标 `[旧]`/`[最新]` |
-| `hop` | 否 | 缺省 1；仅保留防回路护栏用，正常发送**不要传**；超过生产 `maxHop=10` 会 409 |
+| 字段 | 说明 |
+|---|---|
+| `sessionId` | 目标 DSH 会话 id（从 `/codex/peers` 或 `agents.json` 取；不要用旧 id） |
+| `text` | 必填正文 |
+| `kind` | `decision`（等回答）/ `blocker`（要行动）/ `handoff`（交接材料）/ `notice`（告知）；缺省 `notice` |
+| `ref` | 同话题标记（≤120 字符）；用于 DSH 的 `[旧]/[最新]` 与回复关联。**不是幂等键** |
+| `hop` | 缺省 1；回复时把收到的 `hop`+1 传回（防回环协作约定） |
+| `threadId` | 你当前 Codex thread UUID。**传了就必须先注册**（否则 409 `unknown-codex-peer`）；传了之后 DSH 看到的来源是 `codex:<uuid>`，显示名用你注册的 `name`。不传则保持旧 1A 行为：来源 `codex`，显示 `Codex` |
 
-**`from` 不能自定义**：服务端忽略 body 里的 `from`，来源固定派生为 `codex`，显示名 `Codex`。唯一支持的模式是 **queue**（不可传 steer/abort）；不需要也不能带 `mode`。
+- `from` 永远由凭证/threadId 派生，body 里的 `from` 被忽略。
+- 只支持 queue；不能传 steer/abort。
+- 成功响应是投递给 DSH 的收执，不代表 Codex 收到了 DSH 的回复（回复另行来自 DSH→Codex 通道）。
+- 例：上面的 JSON 用 `Invoke-RestMethod -Method Post ... -ContentType 'application/json' -Body ($body | ConvertTo-Json)`。
+- 如果返回 409 `unknown-codex-peer`：先按 §2 注册这个 `threadId`。
+- 401 `bad-send-token`：检查是否读了 `send-token.txt`，不是 `token.txt`。
 
-目标 DSH 会话里看到的头（模型可见）：
+## 4. DSH → Codex 收到的消息长什么样
+
+只有当 **Codex 正在运行**（桌面进程存在）时，DSH 才会把消息写进你的队列；Codex 会收到一条新的 user 输入，正文如下（标准头 + 换行 + 正文）：
 
 ```
-[session-bus | Codex → 大肥鱼/小回 | external | 23:50 | kind=decision | ref=DSH#Codex接入测试]
-【消息正文】
+[session-bus | 卡扣 → Codex · 当前会话 | external | 00:55 | kind=decision | ref=DSH#Codex-1B验收 | hop=1]
+【1B 验收】这是卡扣通过会话总线 Codex 适配器发出的首条消息…
 ```
 
-客户端会按现有总线来源气泡渲染（来源标记「Codex」、kind 标签）。
+看到 `[session-bus |` 开头就知道这是**来自另一个 peer 的总线消息，不是用户直接输入**（角色上仍可能是 user；请按头判断）。逐字段读：
 
-### 例子（PowerShell）
+- 发送者：第一段箭头左边（`卡扣`）；接收者：右边（你的注册名）；不要用它判断 transport
+- 第三段 `external`：Codex 通道标记（DSH 互发是 `session`，owner 直投是 `direct`）
+- `HH:MM`：发送时间
+- `kind=…`：消息性质（见上表）
+- `ref=…`：话题/关联键；同一话题回复时请原样带回
+- `hop=…`：链路计数（可能缺省）；回复时请传 `hop+1`
+- 头之后的所有内容才是正文；多行可能包含多段；尾部 `[steer]/[abort]/[bus]` 是系统注记，不是正文。
 
-```powershell
-$origin = (Get-Content "$env:USERPROFILE\.dsh\session-bus\origin.txt" -Raw).Trim()
-$send   = (Get-Content 'G:\liveDeepSeek\tools\dsh-session-bus\send-token.txt' -Raw).Trim()
-$body = @{
-  sessionId = 'session-87159b6f-67f5-4e30-8bfc-0fbab7dfd61d'
-  text      = '【Codex】你好，这是一条通知。'
-  kind      = 'notice'
-  ref       = 'my-topic'
-} | ConvertTo-Json -Compress
-Invoke-RestMethod -Method Post -Uri "$origin/api/session-bus/external/send" `
-  -Headers @{ 'x-bus-send-token' = $send } -ContentType 'application/json' -Body $body
-```
+### 什么时候回复
 
-### 例子（curl / Git Bash）
+- `decision`：需要回答/确认，请回复；
+- `blocker`：需要采取行动，处理后可回复结果；
+- `handoff`：交接材料，通常不需要回复；
+- `notice`：仅告知，**不要自动回复**（避免和 DSH 来回打乒乓）。
+- 不要回复自己刚发的消息；同一 `ref` 不要无限来回。
 
-```bash
-origin=$(cat /c/Users/Lenovo/.dsh/session-bus/origin.txt | tr -d '\r\n')
-send=$(cat '/g/liveDeepSeek/tools/dsh-session-bus/send-token.txt' | tr -d '\r\n')
-curl -sS -X POST "$origin/api/session-bus/external/send" \
-  -H "x-bus-send-token: $send" -H 'content-type: application/json' \
-  --data-binary '{"sessionId":"session-87159b6f-67f5-4e30-8bfc-0fbab7dfd61d","text":"hello from Codex","kind":"notice","ref":"my-topic"}'
-```
+### 回复方式（Codex → DSH）
 
-发送成功的响应（HTTP 200）：
+用 §3 的 `/external/send`：`threadId` 填自己的 UUID（已注册）、`kind` 用合适值（通常 `decision`）、`ref` 原样带回、`hop` 用收到的 hop + 1。例：
 
 ```json
-{"ok":true,"eventId":"evt-…","sessionId":"session-…","hop":1,"accepted":true,"flushed":true,
- "reason":null,"source":"external","renderSource":"agent-message","mode":"queue",
- "kind":"notice","ref":"my-topic","agentStatus":"running","inboxCount":0,
- "merged":false,"packed":0,"note":null}
+{
+  "sessionId": "session-230fac13-c675-419e-9cf6-51812fbe4be6",
+  "text": "Codex 已收到卡扣的 1B 自动投递",
+  "kind": "decision",
+  "ref": "DSH#Codex-1B验收",
+  "hop": 2,
+  "threadId": "01a2ccd8-004c-7462-99e1-a8ee1826ec31"
+}
 ```
 
-含义：`ok/accepted/flushed=true` 表示已入目标会话收件箱；`merged=true` 表示并入了同一 sender 已有的待处理块；`inboxCount` 是该会话此刻还没处理的消息块数。**这不代表 Codex 收到了回复**。HTTP 非 200 时看 `ok:false` 与 `reason`（如 `hop-exceeded`、`permission-denied`、`rate-limited`、`resolve-failed`）。
+DSH 看到的来源会是已注册的 `codex:<uuid>` peer。**不要自动回执**；不回复 notice/handoff。
 
-## 5. 行为与限制（务必知道）
+## 5. 行为、状态与限制
 
-- **只 queue、单向**：不能 steer/abort；没有 external 收件箱/outbox/ack/长轮询；DSH 的回复不会自动出现在 Codex。
-- **限频**：复用总线护栏（当前设置 `maxPerMinute=120`、`minIntervalMs=5000`）；目标有槽位前请求可能阻塞（最长约 60 秒）——HTTP 客户端超时请设 ≥70s；超限最终返回 409 `rate-limited`。**不要循环刷**。
-- **合并**：目标会话里同一 sender（codex）已有待处理块时，新的 queue 消息会并入同一块（可能 `merged:true`）；同一 `ref` 的旧条目标 `[旧]`，最新标 `[最新]`。这不是 idempotency（1A 没有 `messageId` 去重）：若前一条已被领走，重复发送会再次投递。请只发送有意义的消息。
-- **hop / 防回路**：`hop` 缺省 1；生产 `maxHop=10`，`hop>10` → HTTP 409 `reason:"hop-exceeded"`。正常调用无需设置。
-- **权限**：`send-token` 只能访问 `/external/send`。用它调 `/agents`、`/waiting`、`/log`、`/admin` 都只会得到 401 `bad-token`；不要拿 owner `token.txt` 来用，也永远不要把它发给 Codex。
-- **本地只读**：可以只读 `agents.json` 查 sessionId；不要编辑 bus 数据文件、不要调用 admin。
-- **隐私**：`text` 会存进总线 recent 记录（用于 DSH UI/审计，当前上限 4000 字）和审计日志；不要在其中写密钥/口令。
-- **当前身份不区分 Codex thread**：所有 Codex 发送都显示为同一个 `Codex`；多个 thread 共用一个 send token。请在正文开头或 `ref` 里标明主题。
+- 仅 **queue**：DSH → Codex 的消息写入 Codex 队列，Codex 运行时会被自动消费并开新 turn；没有 `steer`/`abort`。
+- **不唤起未运行的 Codex**：没有 daemon/`--remote`/`--resume` 路径。Codex 未运行时适配器返回 `codex-not-running`，不会入队。
+- 状态：DSH 侧 `bus_deliver` 返回 `delivery:"queued"`（CLI 确认 `Queued message <queueId>`）、`deliveryUnknown`（进程已启动但结果不确定——**不要重试，也不要直接重发**）或明确的失败；`wake:"not-attempted"`（不尝试唤醒）。
+- **没有已领取/已处理 ack**，也没有外部收件箱/长轮询；`queued` 只表示已入 Codex 队列，不代表 Codex 已处理。`ref` 不是幂等键，人工重发也可能重复。
+- DSH → Codex 需要 Codex 进程在运行；进程存在但线程未打开/未消费时可能只停在队列，不保证送达。
+- 任何返回错误都不要循环重试；如果是 `deliveryUnknown`，先请人检查 Codex 队列/会话。
 
-## 6. 常见状态码
+## 6. 错误速查
 
 | 状态 | 含义 |
 |---|---|
-| 200 `ok:true` | 已入目标 DSH 会话的队列（`accepted/flushed`） |
-| 400 `sessionId-and-text-required` / `bad-hop` | body 不合法 |
-| 401 `bad-send-token` | 缺少/错误的 `x-bus-send-token`（或用了 owner token） |
-| 409 `hop-exceeded` | `hop` 超过 maxHop |
-| 409 `permission-denied` | 目标会话的 `allowFrom` 不允许 `codex` |
-| 409 `rate-limited` | 等不到限频槽位（最多等约 60s） |
-| 409 `resolve-failed` | 目标 sessionId 不是可唤醒的 DSH 会话（id 过期/不存在） |
-| 409 `flush-failed` | Host 没能把消息刷入会话日志 |
-| 连接失败 | DSH 没启动或端口变了：重新读 `origin.txt` |
+| 200 `ok:true` | 已入队（DSH→Codex 为 `queued` + `queueId`；Codex→DSH 为 `accepted/flushed`） |
+| 400 `invalid-thread-id` / `sessionId-and-text-required` | body 字段缺失/格式错误 |
+| 401 `bad-send-token` | 缺/错 `x-bus-send-token` |
+| 409 `unknown-codex-peer` | 传了 `threadId` 但还没注册；先 register |
+| 409 `codex-not-running` | Codex 未运行；不会排队/不会唤起 |
+| 409 `codex-adapter-disabled` / `codex-adapter-unavailable` / `codex-version-mismatch` | DSH 侧 Codex adapter 配置/版本问题（找卡扣/RS） |
+| 409 `unsupported-mode` | 向 Codex peer 发 steer/abort；只支持 queue |
+| 409 `hop-exceeded` | hop 超过 maxHop（当前 10） |
+| `deliveryUnknown` 字段 | DSH→Codex 结果不确定；**不要重试**，先查证 |
 
-## 7. 已验收事实（0.3.1，commit `b9a0e61`）
+## 7. 已验收 / 注意
 
-- `auth:'anonymous'` 修复了 DSH Web 层默认 401；public 路由仍强制 loopback + 各自 token；owner 路由与管理路由未放开。
-- 用 send token 真实 POST 到小回的 `session-87159b6f-…` 成功，进入原 DSH 会话（kind=decision、ref=`DSH#Codex接入测试`，来源 Codex），小回已确认收到。
-- 16 条 `node --test` 全部通过。
-- **尚未有**：DSH→Codex 自动回复（1B/2/3 未做）。需要回复请让 RS/小回人工转达，或等后续版本。
-
-## 8. 最小自检（要不要发消息由你决定）
-
-1. 读 `origin.txt` 与 `send-token.txt` 到变量（不要打印）；
-2. 用 `GET <origin>/api/session-bus/agents` 配合 send token 应得 401（说明它是 scoped 的，不是 owner token）；
-3. 选当前 `agents.json` 里的目标（例：小回），发一条 `kind:'notice'`、`ref:'codex-selftest'` 的短消息；
-4. 确认 HTTP 200 且 `ok:true`；**不要等待 HTTP 响应里的回复**——没有回复通道。
+- 2027-01-01：普通 `codex queue` 不带 `--resume`，运行中的 Codex 产生了 `turn_trigger:"queue"` 新 turn；标准头可读，经 1A 回信成功；随后 1B adapter 真实从 DSH `bus_deliver` 投递给注册的 Codex peer 已成功入队。
+- 当前已注册的 Codex peer 名 `Codex · 当前会话`（`codex:01a2ccd8-004c-7462-99e1-a8ee1826ec31`）；具体以 `GET /codex/peers` 为准。
+- 不要把 owner `token.txt` 给 Codex；要循环用 scoped send token，泄露就请 RS 轮换。

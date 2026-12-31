@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-bus",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Cross-session message bus for DeepSeek Harness: registered peers, queued/steer/abort delivery, merge + kind/ref marking, recent-history lookup, and sender/receiver cards in Chat.",
   "icon": "./icon.svg",
   "type": "module",
@@ -15,6 +15,7 @@
   },
   "files": [
     "index.js",
+    "codex-adapter.js",
     "client.js",
     "client-body.js",
     "scripts/build-client.mjs",

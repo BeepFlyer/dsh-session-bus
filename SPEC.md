@@ -58,6 +58,8 @@ delivery     投递：一个事件对某个会话的一次 prompt 调用
 | 文件 | 内容 | 变化频率 |
 |---|---|---|
 | `agents.json` | 会话身份 + 长期订阅 + allowInterrupt/allowAbort/memoryPool | 低 |
+| `peers.json` | 外部 Codex peer 注册表（每 thread 一个 `codex:<uuid>`；不含 DSH agents） | 低 |
+| `codex-adapter.json` | Codex adapter 的 owner 配置：enabled/binary/requiredVersion/timeoutMs | 低 |
 | `waiting.json` | 短期等待项（一次性，带 TTL） | 高 |
 | `settings.json` | 护栏与投递设置 | 低 |
 | `deliveries.jsonl` | 投递审计日志，只追加 | — |
@@ -319,12 +321,17 @@ B，B 没放行 A，回信无路）。
 | POST | `/signal` | 外部事件进来：`{source, kind, from, text, attachments[], meta}`。返回 eventId 与匹配到的 delivery 数 |
 | POST | `/deliver` | 直接投递（跳过匹配）：`{sessionId, text}` |
 | POST | `/admin` | owner 级管理动作（owner token） |
-| POST | `/external/send` | Codex 单向 queue 投递：`{sessionId, text, kind?, ref?, hop?}`，header `x-bus-send-token`；发送者固定派生为 `codex`（显示名 `Codex`），忽略 body 的 `from`；只支持 queue，无外部收件箱/回执（0.3.1，1A） |
+| POST | `/external/send` | Codex → DSH queue 投递：`{sessionId, text, kind?, ref?, hop?, threadId?}`，header `x-bus-send-token`。不带 threadId 为 1A 兼容（来源 `codex`）；带已注册 threadId 时来源为 `codex:<uuid>`，忽略 body 的 `from`。只支持 queue，无外部收件箱/回执（0.4.0，1B） |
+| POST | `/codex/register` | Codex scoped token：`{threadId, name?, role?}` → 幂等注册 peer `codex:<uuid>`（不唤醒 thread） |
+| POST | `/codex/unregister` | Codex scoped token：`{threadId}` 注销自己的 Codex peer |
+| GET | `/codex/peers` | Codex scoped token：公开 peer 目录（DSH + Codex；含 adapter/capabilities/status） |
 | GET | `/agents` | 列出已注册会话 |
 | GET | `/waiting` | 列出等待项 |
 | GET | `/log?limit=50` | 最近的投递审计 |
 
-**鉴权**：loopback + token。`token.txt`（owner/admin 级，环境变量 `BUS_TOKEN`）只给受信任的 owner 脚本；`send-token.txt`（环境变量 `BUS_SEND_TOKEN`，首次加载自动生成，git-ignored）只对 `/external/send` 有效，拿它访问 owner 路由返回 401。HMAC + 时间戳防重放可选（默认关），external 开启时以 send token 作为 secret。
+**鉴权**：loopback + token。`token.txt`（owner/admin 级，环境变量 `BUS_TOKEN`）只给受信任的 owner 脚本；`send-token.txt`（环境变量 `BUS_SEND_TOKEN`，首次加载自动生成，git-ignored）只对 `/external/send` 与 `/codex/*` 有效，拿它访问 owner 路由返回 401。HMAC + 时间戳防重放可选（默认关），external 开启时以 send token 作为 secret。
+
+**1B Codex 适配器**：DSH 的 `bus_deliver` 到 `peers.json` 里的 Codex peer 时只允许 queue，跳过 `resolveAgent`；owner 的 `codex-adapter.json` 校验 enabled/binary/version，并检查 Codex 正在运行（否则 `codex-not-running`，不排队不唤醒）。调用 `codex queue --thread <uuid> --message <标准头+正文>`（**不带 `--resume`**），解析 `Queued message <queueId>` → `delivery:"queued"`；超时/异常/无凭证输出 → `deliveryUnknown`（不得自动重试）；`bus_recent` 用 `queued`/`deliveryUnknown`/`failed` 报告。`steer`/`abort` 对 Codex peer 返回 `unsupported-mode`。详见 `docs/CODEX-ADAPTER-DESIGN.md` 与 `docs/CODEX-GUIDE.md`。
 
 ### 8.2 会话侧工具（给 agent）
 
