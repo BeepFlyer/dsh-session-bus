@@ -157,10 +157,31 @@ dsh plugin --profile desktop add link:/path/to/dsh-session-bus
 
 浏览器设置页走同源 Cookie 栅栏的 `/api/session-bus-admin`，不暴露 token。当前地址写在 `<BUS_DIR>/origin.txt`。
 
+### Codex 单向发送（0.3.1 · scoped send token）
+
+Codex 或其他外部程序可以用**独立的发送凭证**向指定的 DSH 顶层会话投递一条 queue 消息；它**不能**读注册表、调用管理接口或改设置。
+
+- 凭证文件：插件目录下 `send-token.txt`（首次加载自动生成，已在 `.gitignore`；也可用环境变量 `BUS_SEND_TOKEN` 覆盖）；**不要**把 `token.txt`（owner/admin 级）发给 Codex；
+- 请求：`POST /api/session-bus/external/send`，请求头 `x-bus-send-token: <send-token>`，`content-type: application/json`；
+- body：`{sessionId, text, kind?, ref?, hop?}`——`kind` 为 decision/blocker/handoff/notice（缺省 notice），`ref` 同话题标记，`hop` 缺省 1；
+- 发送者由凭证派生为 **Codex**（`from: codex`；body 里的 `from` 会被忽略），消息头为 `[session-bus | Codex → <目标名> | external | HH:MM | kind=… | ref=…]`，在 DSH 会话里按普通总线来源气泡显示并唤醒原会话；
+- 只支持单向 queue；**当前没有外部收件箱/回执**，DSH 会话的回复不会自动回到 Codex（这是 1B 及以后的事）；
+- 继续受 loopback、目标 `allowFrom`、`maxHop`、全局/会话限频、同发送方合并约束；无凭证/错凭证 401，hop 超限/被拒 409，参数错误 400。
+
+```powershell
+$origin = (Get-Content "$env:USERPROFILE\.dsh\session-bus\origin.txt" -Raw).Trim()
+$send   = (Get-Content "G:\liveDeepSeek\tools\dsh-session-bus\send-token.txt" -Raw).Trim()
+$body = @{ sessionId='session-87159b6f-67f5-4e30-8bfc-0fbab7dfd61d'; text='hello from Codex'; kind='notice'; ref='my-topic' } | ConvertTo-Json
+Invoke-RestMethod -Method Post "$origin/api/session-bus/external/send" -Headers @{'x-bus-send-token'=$send} -ContentType 'application/json' -Body $body
+```
+
+> 版本说明：按 0.3.1 起，所有 session-bus public 路由在 DSH `webServer` 注册时显式带 `auth:'anonymous'`，否则新版 DSH 的默认登录态栅栏会在插件校验 token 之前直接返回 401 `unauthorized`。管理路由 `/api/session-bus/admin` 仍只认 owner token；浏览器同源 `/api/session-bus-admin` 不受影响。
+
 ## 存储与安全
 
 - 存储：`~/.dsh/session-bus/`（`agents.json`、`waiting.json`、`settings.json`、`deliveries.jsonl`、`state/recent.jsonl`、`origin.txt`）。
-- 只监听 loopback；`token.txt` 不入库；未注册投递会记 `unregistered: true` 与限频 warning。
+- 只监听 loopback；`token.txt` 与 `send-token.txt` 都不入库；未注册投递会记 `unregistered: true` 与限频 warning。
+- 凭证分权：`token.txt` 是 owner/admin 级（可调 `/admin`）；`send-token.txt` 只对 `/external/send` 有效，拿它访问 `/agents`、`/admin` 等 owner 路由会 401。不要把 owner token 给外部脚本。
 - HMAC + 时间戳防重放可选（默认关），开启后 `x-bus-signature = HMAC-SHA256(secret, timestamp + "\n" + rawBody)`。
 - 消息正文**不写进模型之外的第三处**：recent 只存投递记录（正文上限 4000 字），用于 UI 回执与 `bus_recent`。
 

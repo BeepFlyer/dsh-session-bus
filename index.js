@@ -20,9 +20,13 @@ const RECENT_FILE = path.join(RECENT_DIR, 'recent.jsonl');
 const REGISTRY_FILE = path.join(RECENT_DIR, 'registry.jsonl');
 const SETTINGS_FILE = path.join(BUS_DIR, 'settings.json');
 const TOKEN_FILE = path.join(here, 'token.txt');
+const SEND_TOKEN_FILE = path.join(here, 'send-token.txt');
 
 const BASE = '/api/session-bus';
-const PUBLIC_PATHS = [BASE + '/signal', BASE + '/deliver', BASE + '/agents', BASE + '/waiting', BASE + '/log', BASE + '/admin'];
+const EXTERNAL_SEND_PATH = BASE + '/external/send';
+const EXTERNAL_SENDER_ID = 'codex';
+const EXTERNAL_SENDER_NAME = 'Codex';
+const PUBLIC_PATHS = [BASE + '/signal', BASE + '/deliver', BASE + '/agents', BASE + '/waiting', BASE + '/log', BASE + '/admin', EXTERNAL_SEND_PATH];
 const ADMIN_PATH = '/api/session-bus-admin';
 const WINDOW_MS = 3000;
 const STALE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -70,6 +74,9 @@ function ensureStore() {
   // Generate the loopback token on first run so a fresh install works without a manual step.
   try {
     if (!existsSync(TOKEN_FILE)) writeFileSync(TOKEN_FILE, randomBytes(24).toString('hex') + '\n', { encoding: 'utf8', mode: 0o600 });
+    if (!existsSync(SEND_TOKEN_FILE) && !(process.env.BUS_SEND_TOKEN || '').trim()) {
+      writeFileSync(SEND_TOKEN_FILE, randomBytes(24).toString('hex') + '\n', { encoding: 'utf8', mode: 0o600 });
+    }
   } catch (_error) {}
 }
 
@@ -195,6 +202,17 @@ function readToken() {
   }
 }
 
+function readSendToken() {
+  const fromEnv = process.env.BUS_SEND_TOKEN;
+  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return fromEnv.trim();
+  try {
+    const value = readFileSync(SEND_TOKEN_FILE, 'utf8').trim();
+    return value === '' ? null : value;
+  } catch (_error) {
+    return null;
+  }
+}
+
 function isLoopback(address) {
   return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
 }
@@ -285,14 +303,14 @@ function inboxPathFor(source, date) {
   return path.join(INBOX_DIR, source + '-' + day + '.jsonl');
 }
 
-function verifyHmac(req, rawBody, settings) {
+function verifyHmac(req, rawBody, settings, secretOverride) {
   if (settings.hmacEnabled !== true) return { ok: true };
   const timestamp = String(req.headers['x-bus-timestamp'] || '');
   const signature = String(req.headers['x-bus-signature'] || '');
   if (timestamp === '' || signature === '') return { ok: false, reason: 'hmac-missing' };
   const seconds = Number(timestamp);
   if (!Number.isFinite(seconds) || Math.abs(Date.now() / 1000 - seconds) > HMAC_SKEW_SECONDS) return { ok: false, reason: 'hmac-stale' };
-  const secret = settings.hmacSecret || readToken() || '';
+  const secret = settings.hmacSecret || secretOverride || readToken() || '';
   if (secret === '') return { ok: false, reason: 'hmac-no-secret' };
   const expected = createHmac('sha256', secret).update(timestamp + '\n' + rawBody).digest();
   let provided;
@@ -1025,11 +1043,80 @@ export function apply(ctx) {
       throw Object.assign(new Error('unknown action: ' + String(action)), { code: 'bad-request' });
     }
 
+    // Codex 单向发送（scoped send token；不是 owner/admin token）
+    async function externalSendHandler(req, res) {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'method-not-allowed' });
+        return;
+      }
+      const expected = readSendToken();
+      if (expected === null) {
+        sendJson(res, 500, { ok: false, error: 'send-token-not-configured' });
+        return;
+      }
+      if (String(req.headers['x-bus-send-token'] ?? '') !== expected) {
+        sendJson(res, 401, { ok: false, error: 'bad-send-token' });
+        return;
+      }
+      try {
+        const rawBody = await readRawBody(req);
+        const settings = readSettings();
+        const hmac = verifyHmac(req, rawBody, settings, expected);
+        if (!hmac.ok) {
+          sendJson(res, 401, { ok: false, error: hmac.reason });
+          return;
+        }
+        const payload = parseJson(rawBody);
+        const sessionId = String((payload && payload.sessionId) || '').trim();
+        const text = typeof (payload && payload.text) === 'string' ? payload.text.trim() : '';
+        if (sessionId === '' || text === '') {
+          sendJson(res, 400, { ok: false, error: 'sessionId-and-text-required' });
+          return;
+        }
+        const kindRaw = typeof payload.kind === 'string' ? payload.kind : 'notice';
+        const kind = ['decision', 'blocker', 'handoff', 'notice'].includes(kindRaw) ? kindRaw : 'notice';
+        const ref = typeof payload.ref === 'string' ? payload.ref.replace(/[|\]\n]/g, ' ').trim().slice(0, 120) : '';
+        let hop = 1;
+        if (payload.hop !== undefined && payload.hop !== null) {
+          const numeric = Number(payload.hop);
+          if (!Number.isFinite(numeric) || numeric < 0) {
+            sendJson(res, 400, { ok: false, error: 'bad-hop' });
+            return;
+          }
+          hop = Math.trunc(numeric);
+        }
+        const agents = readAgents().agents;
+        const target = findAgent(agents, sessionId);
+        const targetName = (target && target.name) || sessionId;
+        const header = '[session-bus | ' + EXTERNAL_SENDER_NAME + ' → ' + targetName + ' | external | ' + localTime(new Date()) + ' | kind=' + kind + (ref === '' ? '' : ' | ref=' + ref) + ']';
+        const entry = await deliverOnce({
+          eventId: 'evt-' + randomUUID(),
+          sessionId,
+          from: EXTERNAL_SENDER_ID,
+          source: 'external',
+          hop,
+          mode: 'queue',
+          kind,
+          ref,
+          text: header + '\n' + text
+        });
+        sendJson(res, entry.ok ? 200 : 409, { ok: entry.ok, ...entry });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: String((error && error.message) || error), code: (error && error.code) || null });
+      }
+    }
+
     // ---- public HTTP (loopback + shared token) ----
     const publicHandler = async (req, res) => {
       const remote = req.socket?.remoteAddress;
       if (!isLoopback(remote)) {
         sendJson(res, 403, { ok: false, error: 'loopback-only' });
+        return;
+      }
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const route = url.pathname;
+      if (route === EXTERNAL_SEND_PATH) {
+        await externalSendHandler(req, res);
         return;
       }
       const expected = readToken();
@@ -1041,8 +1128,6 @@ export function apply(ctx) {
         sendJson(res, 401, { ok: false, error: 'bad-token' });
         return;
       }
-      const url = new URL(req.url || '/', 'http://127.0.0.1');
-      const route = url.pathname;
       try {
         const settings = readSettings();
         if (route === BASE + '/agents' && req.method === 'GET') {
@@ -1582,7 +1667,7 @@ export function apply(ctx) {
     };
 
     c.effect(() => {
-      const disposers = PUBLIC_PATHS.map((routePath) => c.webServer.register({ kind: 'exact', path: routePath, handler: publicHandler }));
+      const disposers = PUBLIC_PATHS.map((routePath) => c.webServer.register({ kind: 'exact', path: routePath, handler: publicHandler, auth: 'anonymous' }));
       disposers.push(c.connection.fetch.register({ path: ADMIN_PATH, methods: ['GET', 'POST'], requestBody: 'buffered', fetch: adminHandler }));
       publishOrigin(0);
       return () => {

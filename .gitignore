@@ -1,5 +1,6 @@
 # 本机凭证
 token.txt
+send-token.txt
 *.token
 .env
 

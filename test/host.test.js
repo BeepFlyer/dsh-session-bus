@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 
 // Isolate the bus store before importing the plugin (BUS_DIR is read at module load).
 const busDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-session-bus-test-'));
 process.env.BUS_DIR = busDir;
+process.env.BUS_TOKEN = 'test-owner-token';
+process.env.BUS_SEND_TOKEN = 'test-send-token';
 fs.writeFileSync(
   path.join(busDir, 'settings.json'),
   JSON.stringify({ version: 1, maxHop: 3, maxPerMinute: 100, minIntervalMs: 0, defaultTtlSeconds: 1800, hmacEnabled: false, hmacSecret: null }, null, 2) + '\n',
@@ -18,6 +21,7 @@ const { apply } = await import('../index.js?test=' + Date.now());
 const tools = new Map();
 const effects = [];
 const agents = new Map();
+const routes = new Map();
 
 function fakeAgent(id, status) {
   const inbox = {
@@ -66,7 +70,10 @@ const c = {
     return dispose;
   },
   webServer: {
-    register: () => () => {},
+    register: (route) => {
+      routes.set(route.path, route);
+      return () => {};
+    },
     getOrigin: () => 'http://127.0.0.1:12345'
   },
   connection: { fetch: { register: () => () => {} } },
@@ -175,6 +182,146 @@ test('unregistered delivery is recorded but resolves nothing', async () => {
     tools.get('bus_deliver').execute({ sessionId: 'session-missing', text: 'hi' }, caller),
     /bus_deliver failed/
   );
+});
+
+function invokePublic(routePath, options = {}) {
+  const { method = 'POST', headers = {}, body, remote = '127.0.0.1' } = options;
+  const req = Readable.from(body === undefined ? [] : [Buffer.from(body)]);
+  req.method = method;
+  req.url = routePath;
+  req.headers = headers;
+  req.socket = { remoteAddress: remote };
+  const res = {
+    status: 0,
+    text: '',
+    writeHead(status) {
+      this.status = status;
+    },
+    end(chunk) {
+      if (chunk !== undefined) this.text += String(chunk);
+    }
+  };
+  return routes.get(routePath).handler(req, res).then(() => {
+    let json = null;
+    try {
+      json = JSON.parse(res.text);
+    } catch (_error) {}
+    return { status: res.status, text: res.text, json };
+  });
+}
+
+test('all public routes opt out of DSH web auth while admin fetch stays browser-only', () => {
+  const publicPaths = [
+    '/api/session-bus/signal',
+    '/api/session-bus/deliver',
+    '/api/session-bus/agents',
+    '/api/session-bus/waiting',
+    '/api/session-bus/log',
+    '/api/session-bus/admin',
+    '/api/session-bus/external/send'
+  ];
+  for (const routePath of publicPaths) {
+    assert.equal(routes.get(routePath)?.auth, 'anonymous', routePath);
+  }
+  assert.equal(routes.has('/api/session-bus-admin'), false);
+});
+
+test('scoped send token reaches external send only; owner routes reject it and no token is rejected', async () => {
+  agents.set('session-x', fakeAgent('session-x', 'idle'));
+  const noToken = await invokePublic('/api/session-bus/external/send', { body: '{}' });
+  assert.equal(noToken.status, 401);
+  assert.equal(noToken.json.error, 'bad-send-token');
+
+  const ownerOnSend = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-owner-token' },
+    body: JSON.stringify({ sessionId: 'session-x', text: 'nope' })
+  });
+  assert.equal(ownerOnSend.status, 401);
+
+  const scopedOnOwner = await invokePublic('/api/session-bus/agents', {
+    method: 'GET',
+    headers: { 'x-bus-token': 'test-send-token' }
+  });
+  assert.equal(scopedOnOwner.status, 401);
+  assert.equal(scopedOnOwner.json.error, 'bad-token');
+
+  const ownerOnOwner = await invokePublic('/api/session-bus/agents', {
+    method: 'GET',
+    headers: { 'x-bus-token': 'test-owner-token' }
+  });
+  assert.equal(ownerOnOwner.status, 200);
+  assert.equal(ownerOnOwner.json.ok, true);
+});
+
+test('external send preserves kind/ref, derives source from the credential and never trusts body.from', async () => {
+  agents.set('session-y', fakeAgent('session-y', 'idle'));
+  const sent = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({
+      sessionId: 'session-y',
+      text: 'Codex 接入测试',
+      kind: 'handoff',
+      ref: 'skyworld-player-controller',
+      from: 'owner'
+    })
+  });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.json.ok, true);
+  assert.equal(sent.json.kind, 'handoff');
+  assert.equal(sent.json.ref, 'skyworld-player-controller');
+  const message = agents.get('session-y').inbox.nextTurn[0];
+  assert.equal(message.source.kind, 'agent-message');
+  assert.equal(message.source.senderSessionId, 'codex');
+  assert.ok(message.content[0].text.startsWith('[session-bus | Codex → session-y | external | '));
+  assert.match(message.content[0].text, /kind=handoff/);
+  assert.match(message.content[0].text, /ref=skyworld-player-controller/);
+  assert.match(message.content[0].text, /Codex 接入测试/);
+});
+
+test('external send uses queue only, merges repeat senders and rejects hop-exceeded', async () => {
+  agents.set('session-z', fakeAgent('session-z', 'idle'));
+  const first = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ sessionId: 'session-z', text: 'first' })
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.json.mode, 'queue');
+  const second = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ sessionId: 'session-z', text: 'second' })
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.json.merged, true);
+  assert.equal(agents.get('session-z').inbox.nextTurn.length, 1);
+
+  const tooManyHops = await invokePublic('/api/session-bus/external/send', {
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ sessionId: 'session-z', text: 'loop', hop: 4 })
+  });
+  assert.equal(tooManyHops.status, 409);
+  assert.equal(tooManyHops.json.reason, 'hop-exceeded');
+  assert.equal(agents.get('session-z').inbox.nextTurn.length, 1);
+
+  const nonLoopback = await invokePublic('/api/session-bus/external/send', {
+    remote: '10.0.0.5',
+    headers: { 'x-bus-send-token': 'test-send-token' },
+    body: JSON.stringify({ sessionId: 'session-z', text: 'remote' })
+  });
+  assert.equal(nonLoopback.status, 403);
+  assert.equal(nonLoopback.json.error, 'loopback-only');
+});
+
+test('owner public deliver route still works unchanged with the owner token', async () => {
+  agents.set('session-owner-target', fakeAgent('session-owner-target', 'idle'));
+  const sent = await invokePublic('/api/session-bus/deliver', {
+    headers: { 'x-bus-token': 'test-owner-token' },
+    body: JSON.stringify({ sessionId: 'session-owner-target', text: 'owner hi' })
+  });
+  assert.equal(sent.status, 200);
+  assert.equal(sent.json.ok, true);
+  const message = agents.get('session-owner-target').inbox.nextTurn[0];
+  assert.ok(message.content[0].text.startsWith('[session-bus | owner → '));
+  assert.equal(message.source.kind, 'webhook');
 });
 
 test.after(() => {

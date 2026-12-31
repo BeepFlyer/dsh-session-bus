@@ -310,17 +310,21 @@ B，B 没放行 A，回信无路）。
 
 ### 8.1 HTTP 路由（给外部进程，如飞书桥）
 
-前缀 `/api/session-bus`。**只接受 loopback**，带共享 token（`x-bus-token`）。
+前缀 `/api/session-bus`。**只接受 loopback**。owner 路由带共享 token（`x-bus-token`）；`/external/send` 用独立的 scoped send token（`x-bus-send-token`）。
+
+> DSH 的 `webServer` 默认要求登录态（`auth ?? 'required'`）。本插件的 public 路由注册时显式传 `auth:'anonymous'`，再由 handler 自己做 loopback + token 校验；不要删除这个字段。管理用的 `/api/session-bus-admin` 仍走同源 Cookie 栅栏的 `connection.fetch`，不进入 `webServer` 路由表。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | POST | `/signal` | 外部事件进来：`{source, kind, from, text, attachments[], meta}`。返回 eventId 与匹配到的 delivery 数 |
 | POST | `/deliver` | 直接投递（跳过匹配）：`{sessionId, text}` |
+| POST | `/admin` | owner 级管理动作（owner token） |
+| POST | `/external/send` | Codex 单向 queue 投递：`{sessionId, text, kind?, ref?, hop?}`，header `x-bus-send-token`；发送者固定派生为 `codex`（显示名 `Codex`），忽略 body 的 `from`；只支持 queue，无外部收件箱/回执（0.3.1，1A） |
 | GET | `/agents` | 列出已注册会话 |
 | GET | `/waiting` | 列出等待项 |
 | GET | `/log?limit=50` | 最近的投递审计 |
 
-**鉴权**：loopback + token。接飞书时升级为 HMAC 签名 + 时间戳防重放（P1）。
+**鉴权**：loopback + token。`token.txt`（owner/admin 级，环境变量 `BUS_TOKEN`）只给受信任的 owner 脚本；`send-token.txt`（环境变量 `BUS_SEND_TOKEN`，首次加载自动生成，git-ignored）只对 `/external/send` 有效，拿它访问 owner 路由返回 401。HMAC + 时间戳防重放可选（默认关），external 开启时以 send token 作为 secret。
 
 ### 8.2 会话侧工具（给 agent）
 
