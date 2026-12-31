@@ -5,6 +5,7 @@
 > RS 已定：**每个 Codex thread 一个 peer**；**支持外部注册**；Codex 应能方便地注册自己的某个会话。
 > 评审处理：补充 `deliveryUnknown`、明确 `ref` 不是幂等键；**阶段 0 的最小续接实验通过前，自动唤起一律标为未确认/未支持，不启动 1B 适配器实现。**
 > **2027-01-01 RS 补充：如果 Codex 没在运行，不需要唤起会话。** 因此 daemon/`--remote` 续接不再是 1B 的前置条件；1B 只做“Codex 正在运行时把消息投进去”。阶段 0 改为验证“运行中的 Codex 能否被 `codex queue` 消费并产生新 turn”，**不使用 `--resume`**。
+> **2027-01-01 阶段 0 已通过**：运行中的 Codex + 不带 `--resume` 的普通 `codex queue` 产生了 `turn_trigger:"queue"` 新 turn，读到标准头并经 1A 回信；详见 §9.5。**1B 可进入实现。**
 
 ## 1. 目标与非目标
 
@@ -251,6 +252,17 @@ Codex thread 收到（由适配器把以下文本放进 `--message`，适配器�
 - `codex doctor`：version `0.180.0-alpha.5.1`，install method `other`，`package root —`，`managed by npm/bun/pnpm: no`（说明当前哈希目录的二进制是 standalone 形式，缺完整 local package）。
 - 默认 PATH 旁 `codex.exe` 为 0.130.0-alpha.5，其 `app-server` 没有 `daemon` 子命令，不能拿它的 daemon 代替。
 - **未发送任何 queue 消息**。该结果只说明 daemon 路径不可用；按 RS 2027-01-01 新口径（Codex 未运行不要求唤起），**daemon 不再是前置条件**。下一步按修订后的 §9.3 验证：Codex 运行中时，不带 `--resume` 的普通 `codex queue` 是否能被消费并产生新 turn。
+
+### 9.5 阶段 0 第二轮：PASS（2027-01-01，普通 queue，无 `--resume`）
+
+- **操作**：Codex 桌面端在运行。用 0.180.0-alpha.5.1 的 `codex.exe` 执行一次（不重试）：
+  `codex queue --thread 01a2ccd8-004c-7462-99e1-a8ee1826ec31 --message "<标准头+正文>"`，不带 `--resume`。
+- **CLI**：退出 0，输出 `Queued message 01a2cd02-64c4-78f3-9b61-56f183b2cca7 for thread …`，没有 `could not resume` 警告。
+- **实际新 turn（rollout）**：本地时间 00:50:19.644（UTC 16:50:19.644Z）出现 `task_started`，`turn_attribution.turn_trigger:"queue"`，turn_id `01a2cd02-7357-7ac1-91fe-3c07b82de004`；同一秒的 user message 文本以
+  `[session-bus | 卡扣 → Codex | external | 00:50 | kind=decision | ref=DSH#Codex续接实验2 | hop=1]` 开头并包含换行后的正文（**多行文本经 argv 正常送达**）。
+- **Codex 反应**：turn 中推理到 00:52:00；明确表示「看到了标准头和实验 2 正文」，随后按约定回信；00:52:13 `task_complete`。
+- **回信**：`listRecent from=codex` 在 00:52:07 记录到 `to=卡扣, kind=decision, ref=DSH#Codex续接实验2, text='Codex 已收到卡扣的 queue 投递（实验2）'`；Codex 称 `accepted=true, flushed=true`。
+- **结论**：**PASS**——运行中的 Codex 会被普通 `codex queue` 消费并产生新 turn，标准头可读，经 1A 的往返链路成立；无需 daemon/`--remote`。仍未验证/不需要验证：Codex 未运行时的唤起（按 RS 口径不做）；独立 daemon `--resume` 路径（已不采用）。
 
 ## 10. 实施拆分与工作量（1B 最小版）
 
